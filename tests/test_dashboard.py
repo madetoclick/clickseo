@@ -1,0 +1,246 @@
+import http.client
+import json
+import threading
+import unittest
+from pathlib import Path
+
+from clickseo.dashboard import (
+    HOST,
+    MAX_INPUT_BYTES,
+    PORT,
+    create_server,
+    inject_meta_description,
+    sanitize_filename,
+)
+
+
+class TestDashboardHelpers(unittest.TestCase):
+    def test_defaults_bind_to_localhost_8765(self) -> None:
+        self.assertEqual(HOST, "127.0.0.1")
+        self.assertEqual(PORT, 8765)
+
+    def test_sanitize_filename_strips_paths_and_controls(self) -> None:
+        self.assertEqual(sanitize_filename("../../etc/passwd"), "passwd")
+        self.assertEqual(sanitize_filename(r"C:\secret\page.html"), "page.html")
+        self.assertEqual(sanitize_filename("dir%2Fdemo.html\r\n"), "demo.html")
+        self.assertEqual(sanitize_filename(None), "uploaded.html")
+
+    def test_inject_meta_description_handles_missing_and_self_closing_head(self) -> None:
+        updated_missing, tag = inject_meta_description(
+            "<html><body><h1>Hi</h1></body></html>",
+            'A "quoted" & <safe> summary',
+        )
+        self.assertEqual(
+            tag,
+            '<meta name="description" content="A &quot;quoted&quot; &amp; &lt;safe&gt; summary">',
+        )
+        self.assertTrue(updated_missing.startswith("<head>\n  <meta name=\"description\""))
+
+        updated_self_closing, _ = inject_meta_description(
+            "<html><head/><body><h1>Hi</h1></body></html>",
+            "Summary",
+        )
+        self.assertIn("<head>\n  <meta name=\"description\" content=\"Summary\">\n</head>", updated_self_closing)
+
+
+class TestDashboardServer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = create_server("127.0.0.1", 0)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            response = conn.getresponse()
+            data = response.read()
+            resp_headers = {k.lower(): v for k, v in response.getheaders()}
+            return response.status, resp_headers, data
+        finally:
+            conn.close()
+
+    def test_serves_dashboard_assets_and_security_headers(self) -> None:
+        status, headers, body = self._request("GET", "/")
+        html = body.decode("utf-8")
+        self.assertEqual(status, 200)
+        self.assertIn("Click", html)
+        self.assertIn("SEO", html)
+        self.assertIn("by Made to Click", html)
+        self.assertIn("Content-Security-Policy".lower(), headers)
+        self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+
+        status, _, css_body = self._request("GET", "/static/styles.css")
+        self.assertEqual(status, 200)
+        self.assertIn("#ff4549", css_body.decode("utf-8").lower())
+
+        status, _, js_body = self._request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn("/api/audit", js_body.decode("utf-8"))
+
+        status, _, _ = self._request("GET", "/unknown")
+        self.assertEqual(status, 404)
+
+    def test_audit_endpoint_reports_demo_html_and_leaves_file_unchanged(self) -> None:
+        demo_path = Path(__file__).resolve().parent.parent / "examples" / "demo.html"
+        original_bytes = demo_path.read_bytes()
+
+        status, _, body = self._request(
+            "POST",
+            "/api/audit",
+            body=original_bytes,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Filename": "examples%2Fdemo.html",
+            },
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["filename"], "demo.html")
+        self.assertEqual(data["passed"], 2)
+        self.assertEqual(data["missing"], 1)
+        self.assertEqual(data["total"], 3)
+
+        by_code = {item["code"]: item for item in data["checks"]}
+        self.assertEqual(by_code["missing_title"]["status"], "PASS")
+        self.assertEqual(by_code["missing_description"]["status"], "MISSING")
+        self.assertTrue(by_code["missing_description"]["fix"])
+        self.assertEqual(by_code["missing_h1"]["status"], "PASS")
+        self.assertEqual(demo_path.read_bytes(), original_bytes)
+
+    def test_audit_endpoint_rejects_empty_invalid_utf8_json_and_oversized_input(self) -> None:
+        status, _, body = self._request(
+            "POST",
+            "/api/audit",
+            body=b"",
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("empty", json.loads(body.decode("utf-8"))["error"].lower())
+
+        status, _, body = self._request(
+            "POST",
+            "/api/audit",
+            body=b"\xff\xfe\x00\x00",
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("utf-8", json.loads(body.decode("utf-8"))["error"].lower())
+
+        status, _, body = self._request(
+            "POST",
+            "/api/audit",
+            body=json.dumps({"path": "/etc/passwd"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 415)
+        self.assertIn("file paths", json.loads(body.decode("utf-8"))["error"].lower())
+
+        oversized = b"a" * (MAX_INPUT_BYTES + 1)
+        try:
+            status, _, body = self._request(
+                "POST",
+                "/api/audit",
+                body=oversized,
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            self.assertEqual(status, 413)
+            self.assertIn("2 mib", json.loads(body.decode("utf-8"))["error"].lower())
+        except (BrokenPipeError, ConnectionResetError):
+            self.fail("Server closed socket before returning 413 JSON response.")
+
+    def test_audit_endpoint_accepts_exact_2_mib_utf8_file(self) -> None:
+        prefix = b"<!doctype html><html><head><title>T</title><meta name=\"description\" content=\"D\"></head><body><h1>H</h1><!--"
+        suffix = b"--></body></html>"
+        padding = b"x" * (MAX_INPUT_BYTES - len(prefix) - len(suffix))
+        payload = prefix + padding + suffix
+        self.assertEqual(len(payload), MAX_INPUT_BYTES)
+
+        status, _, body = self._request(
+            "POST",
+            "/api/audit",
+            body=payload,
+            headers={"Content-Type": "application/octet-stream", "X-Filename": "max.html"},
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["passed"], 3)
+        self.assertEqual(data["missing"], 0)
+
+    def test_preview_fix_escapes_tag_and_reaudits_in_memory(self) -> None:
+        demo_path = Path(__file__).resolve().parent.parent / "examples" / "demo.html"
+        original_text = demo_path.read_text(encoding="utf-8")
+
+        payload = json.dumps(
+            {
+                "filename": "demo.html",
+                "html": original_text,
+                "description": 'Fast <script>alert("x")</script> & local SEO',
+            }
+        ).encode("utf-8")
+        status, _, body = self._request(
+            "POST",
+            "/api/preview-fix",
+            body=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(
+            data["meta_tag"],
+            '<meta name="description" content="Fast &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; local SEO">',
+        )
+        self.assertEqual(data["report"]["passed"], 3)
+        self.assertEqual(data["report"]["missing"], 0)
+        self.assertEqual(demo_path.read_text(encoding="utf-8"), original_text)
+
+    def test_preview_fix_with_whitespace_description_stays_missing(self) -> None:
+        html = "<!doctype html><html><head><title>T</title></head><body><h1>H</h1></body></html>"
+        payload = json.dumps(
+            {"filename": "sample.html", "html": html, "description": "   "}
+        ).encode("utf-8")
+        status, _, body = self._request(
+            "POST",
+            "/api/preview-fix",
+            body=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["report"]["passed"], 2)
+        self.assertEqual(data["report"]["missing"], 1)
+
+    def test_preview_fix_rejects_server_paths_and_bad_requests(self) -> None:
+        bad_payloads = [
+            (b"\xff\xfe", 400, "utf-8"),
+            (b"{not-json", 400, "json"),
+            (b'["list"]', 400, "object"),
+            (json.dumps({"path": "examples/demo.html", "html": "", "description": "x"}).encode("utf-8"), 400, "file paths"),
+            (json.dumps({"html": 123, "description": "x"}).encode("utf-8"), 400, "strings"),
+        ]
+        for body, expected_status, expected_text in bad_payloads:
+            with self.subTest(body=body):
+                status, _, resp = self._request(
+                    "POST",
+                    "/api/preview-fix",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(status, expected_status)
+                self.assertIn(expected_text, json.loads(resp.decode("utf-8"))["error"].lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

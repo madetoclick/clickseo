@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClickSEO by Made to Click</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand">
+        <span class="brand-mark"><span class="brand-click">Click</span><span class="brand-seo">SEO</span></span>
+        <span class="brand-by">by Made to Click</span>
+      </div>
+      <span class="local-pill" aria-label="Local server address">127.0.0.1:8765</span>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <section class="card upload-card" aria-labelledby="upload-heading">
+      <h1 id="upload-heading" class="section-title">Local HTML Audit</h1>
+      <p class="section-subtitle">
+        Choose a local UTF-8 HTML file (up to 2 MiB) to check its title, meta description, and H1.
+        Uploaded HTML is inspected as text only—never executed, rendered, or saved.
+      </p>
+
+      <form id="audit-form" class="audit-form" novalidate>
+        <div class="file-controls">
+          <label class="file-picker" for="html-file">
+            <input id="html-file" type="file" accept=".html,.htm,text/html">
+            <span class="file-picker-btn">Choose HTML file</span>
+            <span id="selected-file-label" class="file-picker-name">No file selected</span>
+          </label>
+          <button id="run-audit-btn" class="btn btn-primary" type="submit">Run audit</button>
+        </div>
+      </form>
+
+      <div id="error-banner" class="alert alert-error" role="alert" hidden></div>
+    </section>
+
+    <section id="results-section" class="card results-card" aria-labelledby="results-heading" hidden>
+      <div class="card-header">
+        <div>
+          <h2 id="results-heading" class="card-title">Original audit</h2>
+          <p id="result-filename" class="filename-label"></p>
+        </div>
+        <div id="result-counts" class="count-group" aria-live="polite"></div>
+      </div>
+
+      <ul id="result-checks" class="check-list"></ul>
+    </section>
+
+    <section id="preview-section" class="card preview-card" aria-labelledby="preview-heading" hidden>
+      <div class="card-header">
+        <div>
+          <h2 id="preview-heading" class="card-title">Meta description fix preview</h2>
+          <p class="section-subtitle preview-note">
+            Temporary in-memory preview only. Your original file is never modified or saved.
+          </p>
+        </div>
+      </div>
+
+      <form id="preview-form" class="preview-form" novalidate>
+        <label class="field-label" for="description-input">Proposed meta description</label>
+        <textarea
+          id="description-input"
+          class="text-input"
+          rows="3"
+          placeholder="Write a concise summary of what this page offers."
+        ></textarea>
+        <div class="preview-actions">
+          <span id="description-length" class="char-count">0 characters</span>
+          <button id="preview-fix-btn" class="btn btn-secondary" type="submit">Preview fix</button>
+        </div>
+      </form>
+
+      <div id="preview-error-banner" class="alert alert-error" role="alert" hidden></div>
+
+      <div id="preview-output" class="preview-output" hidden>
+        <div class="preview-output-header">
+          <h3 class="preview-subtitle">Preview result (temporary copy — separate from original)</h3>
+          <div id="preview-counts" class="count-group" aria-live="polite"></div>
+        </div>
+
+        <div class="code-box">
+          <div class="code-box-label">Escaped meta tag</div>
+          <pre><code id="preview-meta-tag"></code></pre>
+        </div>
+
+        <ul id="preview-checks" class="check-list"></ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container site-footer">
+    <p>Local-first · Runs only on 127.0.0.1:8765 · No external services or file writes.</p>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
