@@ -9,7 +9,7 @@ from html.parser import HTMLParser
 from typing import Callable
 from urllib.parse import urljoin, urlsplit
 
-from clickseo.audit import audit_html
+from clickseo.audit import CheckResult, audit_page
 from clickseo.fetch import (
     BOT_NAME,
     FetchError,
@@ -107,6 +107,8 @@ class PageAuditResult:
     status: str  # "audited" or "failed"
     issues: tuple[str, ...] = ()
     error: str | None = None
+    checks: tuple[CheckResult, ...] = ()
+    x_robots_tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -280,8 +282,23 @@ def crawl_site(
             continue
         audited_final_urls.add(final_url)
 
-        issues = tuple(audit_html(result.html))
-        pages.append(PageAuditResult(url=final_url, status="audited", issues=issues))
+        checks = tuple(
+            audit_page(
+                result.html,
+                page_url=final_url,
+                x_robots_tags=result.x_robots_tags,
+            )
+        )
+        issues = tuple(item.code for item in checks if item.status == "MISSING")
+        pages.append(
+            PageAuditResult(
+                url=final_url,
+                status="audited",
+                issues=issues,
+                checks=checks,
+                x_robots_tags=result.x_robots_tags,
+            )
+        )
 
         for link in extract_anchor_links(result.html, final_url):
             try:

@@ -554,9 +554,13 @@ async function run() {
     assert.equal(elements["mode-file-btn"].getAttribute("aria-selected"), "false");
     assert.equal(elements["file-panel"].hidden, true);
     assert.equal(elements["url-panel"].hidden, false);
-    assert.equal(
+    assert.match(
       elements["mode-description"].textContent,
-      "Checks one page's HTML. JavaScript is not run."
+      /Checks one page's HTML/
+    );
+    assert.match(
+      elements["mode-description"].textContent,
+      /JavaScript is not run/
     );
 
     // Run URL audit.
@@ -1086,6 +1090,261 @@ async function run() {
     return;
   }
 
+  if (scenario === "canonical_indexability_review_badges_and_url_preview_headers") {
+    const calls = [];
+    const fetchedHtml = '<html><head><title>T</title><link rel="canonical" href="guide"></head><body><h1>H</h1></body></html>';
+    const urlChecks = [
+      { code: "missing_title", label: "Title", status: "PASS", category: "core", detail: null, fix: null },
+      { code: "missing_description", label: "Meta description", status: "MISSING", category: "core", detail: null, fix: "Add desc." },
+      { code: "missing_h1", label: "H1", status: "PASS", category: "core", detail: null, fix: null },
+      { code: "canonical_url", label: "Canonical URL", status: "PASS", category: "review", detail: "Points to this page: https://example.com/docs/guide. Target was not fetched.", fix: null },
+      { code: "indexability", label: "Indexability signals", status: "REVIEW", category: "review", detail: "Explicit noindex detected (source: X-Robots-Tag).", fix: null },
+    ];
+    const previewChecks = [
+      urlChecks[0],
+      { code: "missing_description", label: "Meta description", status: "PASS", category: "core", detail: null, fix: null },
+      urlChecks[2],
+      urlChecks[3],
+      urlChecks[4],
+    ];
+    const { elements } = createHarness(async (url, opts) => {
+      calls.push({ url, body: JSON.parse(opts.body) });
+      if (url === "/api/audit-url") {
+        return {
+          ok: true,
+          async json() {
+            return {
+              source: "url",
+              filename: "https://example.com/docs/guide",
+              final_url: "https://example.com/docs/guide",
+              redirects: 1,
+              passed: 3,
+              missing: 1,
+              review: 1,
+              total: 5,
+              checks: urlChecks,
+              html: fetchedHtml,
+              x_robots_tags: ["noindex"],
+            };
+          },
+        };
+      }
+      if (url === "/api/preview-fix") {
+        return {
+          ok: true,
+          async json() {
+            return {
+              meta_tag: '<meta name="description" content="Docs summary">',
+              report: {
+                filename: "https://example.com/docs/guide",
+                passed: 4,
+                missing: 0,
+                review: 1,
+                total: 5,
+                checks: previewChecks,
+              },
+              downloadable: false,
+              download_reason: "Website URL mode is preview-only.",
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    await elements["mode-url-btn"].dispatch("click");
+    elements["url-input"].value = "https://example.com/old";
+    await elements["audit-form"].dispatch("submit");
+
+    assert.match(elements["result-counts"].textContent, /3 passed/);
+    assert.match(elements["result-counts"].textContent, /1 missing/);
+    assert.match(elements["result-counts"].textContent, /1 to review/);
+    assert.equal(elements["report-summary"].textContent, "3 passed, 1 missing, 1 to review");
+    assert.match(elements["result-checks"].textContent, /REVIEW/);
+    assert.match(elements["result-checks"].textContent, /X-Robots-Tag/);
+
+    elements["description-input"].value = "Docs summary";
+    await elements["description-input"].dispatch("input");
+    await elements["preview-form"].dispatch("submit");
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].url, "/api/preview-fix");
+    assert.equal(calls[1].body.page_url, "https://example.com/docs/guide");
+    assert.deepEqual(calls[1].body.x_robots_tags, ["noindex"]);
+    assert.match(elements["preview-counts"].textContent, /4 passed/);
+    assert.match(elements["preview-counts"].textContent, /0 missing/);
+    assert.match(elements["preview-counts"].textContent, /1 to review/);
+    assert.equal(elements["report-before-summary"].textContent, "3 passed, 1 missing, 1 to review");
+    assert.equal(elements["report-after-summary"].textContent, "4 passed, 0 missing, 1 to review");
+    return;
+  }
+
+  if (scenario === "visible_dashboard_masks_urls_and_errors_preserving_preview_context") {
+    const calls = [];
+    let failNext = false;
+    const rawInputUrl = "https://example.com/start?edit_token=keep_me#input_frag";
+    const rawFinalUrl = "https://user:pass@example.com/docs/guide?page_token=secret123#final_frag";
+    const fetchedHtml =
+      '<html><head><title>Guide</title>' +
+      '<link rel="canonical" href="https://example.com/docs/guide?canon_token=other456">' +
+      "</head><body><h1>Guide</h1></body></html>";
+    const canonicalDetail =
+      "Points to another URL variant on https://example.com/docs/guide " +
+      "(query string differs; review item, not proof of an SEO error). Target was not fetched.";
+    const indexDetail = "Googlebot-only noindex detected (source: X-Robots-Tag (googlebot)).";
+    const checks = [
+      { code: "missing_title", label: "Title", status: "PASS", category: "core", detail: null, fix: null },
+      { code: "missing_description", label: "Meta description", status: "MISSING", category: "core", detail: null, fix: "Add desc." },
+      { code: "missing_h1", label: "H1", status: "PASS", category: "core", detail: null, fix: null },
+      { code: "canonical_url", label: "Canonical URL", status: "REVIEW", category: "review", detail: canonicalDetail, fix: null },
+      { code: "indexability", label: "Indexability signals", status: "REVIEW", category: "review", detail: indexDetail, fix: null },
+    ];
+    const previewChecks = [
+      checks[0],
+      { code: "missing_description", label: "Meta description", status: "PASS", category: "core", detail: null, fix: null },
+      checks[2],
+      checks[3],
+      checks[4],
+    ];
+
+    const { elements } = createHarness(async (url, opts) => {
+      calls.push({ url, body: JSON.parse(opts.body) });
+      if (url === "/api/audit-url") {
+        if (failNext) {
+          return errorResponse(
+            400,
+            "Redirect leaves allowed origin: https://user:pass@evil.example/bounce?apikey=boom#frag."
+          );
+        }
+        return {
+          ok: true,
+          async json() {
+            return {
+              source: "url",
+              filename: rawFinalUrl,
+              final_url: rawFinalUrl,
+              redirects: 1,
+              passed: 2,
+              missing: 1,
+              review: 2,
+              total: 5,
+              checks,
+              html: fetchedHtml,
+              x_robots_tags: ["googlebot: noindex"],
+            };
+          },
+        };
+      }
+      if (url === "/api/preview-fix") {
+        return {
+          ok: true,
+          async json() {
+            return {
+              meta_tag: '<meta name="description" content="Summary">',
+              report: {
+                filename: rawFinalUrl,
+                passed: 3,
+                missing: 0,
+                review: 2,
+                total: 5,
+                checks: previewChecks,
+              },
+              downloadable: false,
+              download_reason: "Website URL mode is preview-only.",
+            };
+          },
+        };
+      }
+      if (url === "/api/audit-site") {
+        return {
+          ok: true,
+          async json() {
+            return {
+              source: "site",
+              start_url: "https://user:pass@example.com/?start_secret=abc#top",
+              max_pages: 4,
+              attempts: 2,
+              audited: 1,
+              skipped: 0,
+              failed: 1,
+              queued_remaining: 0,
+              crawl_delay: 0,
+              robots_status: 404,
+              skipped_reasons: [],
+              coverage_partial: true,
+              coverage_message: "Partial coverage for https://user:pass@example.com/list?cov=secret#c.",
+              pages: [
+                {
+                  url: "https://user:pass@example.com/docs/page?page_secret=xyz#s1",
+                  status: "audited",
+                  error: null,
+                  checks,
+                },
+                {
+                  url: "https://user:pass@example.com/broken?fail_secret=999#err",
+                  status: "failed",
+                  error: "Redirect leaves origin: https://user:pass@other.example/path?apikey=leak#here.",
+                  checks: [],
+                },
+              ],
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    // 1. Single-page URL mode masks displayed final URL while preserving input, fetch URL, and preview context.
+    await elements["mode-url-btn"].dispatch("click");
+    elements["url-input"].value = rawInputUrl;
+    await elements["audit-form"].dispatch("submit");
+
+    assert.equal(calls[0].url, "/api/audit-url");
+    assert.equal(calls[0].body.url, rawInputUrl, "actual fetch URL must stay untouched");
+    assert.equal(elements["url-input"].value, rawInputUrl, "editable input must stay untouched");
+    assert.equal(elements["result-filename"].textContent, "https://example.com/docs/guide");
+    assert.doesNotMatch(elements["result-filename"].textContent, /user:pass|page_token|secret123|final_frag/);
+    assert.match(elements["result-checks"].textContent, /REVIEW/);
+    assert.match(elements["result-checks"].textContent, /Googlebot-only noindex/);
+
+    // Preview receives exact unmasked page_url and x_robots_tags.
+    elements["description-input"].value = "Summary";
+    await elements["description-input"].dispatch("input");
+    await elements["preview-form"].dispatch("submit");
+    assert.equal(calls[1].url, "/api/preview-fix");
+    assert.equal(calls[1].body.page_url, rawFinalUrl);
+    assert.deepEqual(calls[1].body.x_robots_tags, ["googlebot: noindex"]);
+
+    // Error banner masks credentials, query strings, and fragments in URLs.
+    failNext = true;
+    await elements["audit-form"].dispatch("submit");
+    assert.equal(
+      elements["error-banner"].textContent,
+      "Redirect leaves allowed origin: https://evil.example/bounce."
+    );
+    assert.doesNotMatch(elements["error-banner"].textContent, /user:pass|apikey=|boom|#frag/);
+
+    // 2. Crawl mode masks start URL, audited URL, failed URL, coverage message, and error URLs.
+    const siteInputUrl = "https://example.com/?crawl_edit=keep#input";
+    await elements["mode-site-btn"].dispatch("click");
+    elements["site-url-input"].value = siteInputUrl;
+    await elements["audit-form"].dispatch("submit");
+
+    assert.equal(calls[3].url, "/api/audit-site");
+    assert.equal(calls[3].body.url, siteInputUrl, "actual crawl start URL must stay untouched");
+    assert.equal(elements["site-url-input"].value, siteInputUrl, "editable crawl input must stay untouched");
+    assert.equal(elements["site-result-url"].textContent, "https://example.com/");
+    assert.equal(elements["site-coverage-banner"].textContent, "Partial coverage for https://example.com/list.");
+    assert.doesNotMatch(
+      elements["site-result-pages"].textContent,
+      /user:pass|page_secret|fail_secret|apikey=|leak|#s1|#err|#here|start_secret|#top/
+    );
+    assert.match(elements["site-result-pages"].textContent, /https:\/\/example\.com\/docs\/page/);
+    assert.match(elements["site-result-pages"].textContent, /https:\/\/example\.com\/broken/);
+    assert.match(elements["site-result-pages"].textContent, /https:\/\/other\.example\/path\./);
+    return;
+  }
+
   if (scenario === "site_print_report_sanitizes_separates_failures_and_clears") {
     let fetchCalls = 0;
     const { elements, getPrintCalls } = createHarness(async () => {
@@ -1253,6 +1512,12 @@ class TestFrontendAuditFlow(unittest.TestCase):
 
     def test_site_crawl_ignores_late_response_and_prevents_stale_display(self) -> None:
         self._run_scenario("site_crawl_ignores_late_response_and_prevents_stale_display")
+
+    def test_canonical_indexability_review_badges_and_url_preview_headers(self) -> None:
+        self._run_scenario("canonical_indexability_review_badges_and_url_preview_headers")
+
+    def test_visible_dashboard_masks_urls_and_errors_preserving_preview_context(self) -> None:
+        self._run_scenario("visible_dashboard_masks_urls_and_errors_preserving_preview_context")
 
     def test_site_print_report_sanitizes_separates_failures_and_clears(self) -> None:
         self._run_scenario("site_print_report_sanitizes_separates_failures_and_clears")

@@ -188,15 +188,21 @@ class TestDashboardServer(unittest.TestCase):
         self.assertEqual(status, 200)
         data = json.loads(body.decode("utf-8"))
         self.assertEqual(data["filename"], "demo.html")
-        self.assertEqual(data["passed"], 2)
+        self.assertEqual(data["passed"], 3)
         self.assertEqual(data["missing"], 1)
-        self.assertEqual(data["total"], 3)
+        self.assertEqual(data["review"], 1)
+        self.assertEqual(data["total"], 5)
 
         by_code = {item["code"]: item for item in data["checks"]}
         self.assertEqual(by_code["missing_title"]["status"], "PASS")
         self.assertEqual(by_code["missing_description"]["status"], "MISSING")
         self.assertTrue(by_code["missing_description"]["fix"])
         self.assertEqual(by_code["missing_h1"]["status"], "PASS")
+        self.assertEqual(by_code["canonical_url"]["status"], "REVIEW")
+        self.assertEqual(by_code["canonical_url"]["category"], "review")
+        self.assertIsNone(by_code["canonical_url"]["fix"])
+        self.assertEqual(by_code["indexability"]["status"], "PASS")
+        self.assertIn("headers were not checked", (by_code["indexability"]["detail"] or "").lower())
         self.assertEqual(demo_path.read_bytes(), original_bytes)
 
     def test_audit_endpoint_rejects_empty_invalid_utf8_json_and_oversized_input(self) -> None:
@@ -255,8 +261,9 @@ class TestDashboardServer(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         data = json.loads(body.decode("utf-8"))
-        self.assertEqual(data["passed"], 3)
+        self.assertEqual(data["passed"], 4)
         self.assertEqual(data["missing"], 0)
+        self.assertEqual(data["review"], 1)
 
     def test_preview_fix_escapes_tag_and_reaudits_in_memory(self) -> None:
         demo_path = Path(__file__).resolve().parent.parent / "examples" / "demo.html"
@@ -281,8 +288,9 @@ class TestDashboardServer(unittest.TestCase):
             data["meta_tag"],
             '<meta name="description" content="Fast &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; local SEO">',
         )
-        self.assertEqual(data["report"]["passed"], 3)
+        self.assertEqual(data["report"]["passed"], 4)
         self.assertEqual(data["report"]["missing"], 0)
+        self.assertEqual(data["report"]["review"], 1)
         self.assertTrue(data["downloadable"])
         self.assertEqual(data["download_filename"], "demo-fixed.html")
         self.assertIn(data["meta_tag"], data["fixed_html"])
@@ -335,8 +343,9 @@ class TestDashboardServer(unittest.TestCase):
         self.assertTrue(file_data["downloadable"])
         self.assertEqual(file_data["download_filename"], "landing-fixed.html")
         self.assertEqual(audit_html(file_data["fixed_html"]), ["missing_h1"])
-        self.assertEqual(file_data["report"]["passed"], 2)
+        self.assertEqual(file_data["report"]["passed"], 3)
         self.assertEqual(file_data["report"]["missing"], 1)
+        self.assertEqual(file_data["report"]["review"], 1)
 
     def test_preview_fix_blocks_download_when_unsafe_or_invalid_source(self) -> None:
         unsafe_html = (
@@ -377,8 +386,9 @@ class TestDashboardServer(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         data = json.loads(body.decode("utf-8"))
-        self.assertEqual(data["report"]["passed"], 2)
+        self.assertEqual(data["report"]["passed"], 3)
         self.assertEqual(data["report"]["missing"], 1)
+        self.assertEqual(data["report"]["review"], 1)
 
     def test_preview_fix_rejects_server_paths_and_bad_requests(self) -> None:
         bad_payloads = [
@@ -452,9 +462,161 @@ class TestDashboardServer(unittest.TestCase):
         self.assertEqual(data["final_url"], "https://example.com/final")
         self.assertEqual(data["filename"], "https://example.com/final")
         self.assertEqual(data["redirects"], 1)
-        self.assertEqual(data["passed"], 2)
+        self.assertEqual(data["passed"], 3)
         self.assertEqual(data["missing"], 1)
+        self.assertEqual(data["review"], 1)
         self.assertEqual(data["html"], fetched_html)
+        self.assertEqual(data["x_robots_tags"], [])
+
+    def test_url_audit_and_preview_preserve_canonical_and_x_robots_headers(self) -> None:
+        fetched_html = (
+            '<!doctype html><html><head><title>Docs</title>'
+            '<link rel="canonical" href="guide">'
+            "</head><body><h1>Guide</h1></body></html>"
+        )
+        fake_result = FetchResult(
+            final_url="https://example.com/docs/guide",
+            html=fetched_html,
+            redirects=1,
+            x_robots_tags=("max-image-preview:large", "noindex"),
+        )
+        with mock.patch("clickseo.dashboard.fetch_html", return_value=fake_result) as mock_fetch:
+            status, _, body = self._request(
+                "POST",
+                "/api/audit-url",
+                body=json.dumps({"url": "https://example.com/start"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+        mock_fetch.assert_called_once_with("https://example.com/start")
+        self.assertEqual(status, 200)
+        audit_data = json.loads(body.decode("utf-8"))
+        self.assertEqual(audit_data["x_robots_tags"], ["max-image-preview:large", "noindex"])
+        audit_by_code = {c["code"]: c for c in audit_data["checks"]}
+        self.assertEqual(audit_by_code["canonical_url"]["status"], "PASS")
+        self.assertEqual(audit_by_code["indexability"]["status"], "REVIEW")
+        self.assertIn("x-robots-tag", (audit_by_code["indexability"]["detail"] or "").lower())
+
+        # Preview re-audit with returned page_url and x_robots_tags keeps canonical & indexability identical.
+        preview_payload = json.dumps(
+            {
+                "source": "url",
+                "filename": audit_data["final_url"],
+                "page_url": audit_data["final_url"],
+                "x_robots_tags": audit_data["x_robots_tags"],
+                "html": audit_data["html"],
+                "description": "Added summary",
+            }
+        ).encode("utf-8")
+        status, _, pbody = self._request(
+            "POST",
+            "/api/preview-fix",
+            body=preview_payload,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        pdata = json.loads(pbody.decode("utf-8"))
+        self.assertFalse(pdata["downloadable"])
+        preview_by_code = {c["code"]: c for c in pdata["report"]["checks"]}
+        self.assertEqual(preview_by_code["missing_description"]["status"], "PASS")
+        self.assertEqual(preview_by_code["canonical_url"]["status"], "PASS")
+        self.assertEqual(preview_by_code["indexability"]["status"], "REVIEW")
+        self.assertEqual(
+            preview_by_code["indexability"]["detail"],
+            audit_by_code["indexability"]["detail"],
+        )
+
+        # Reject page_url / x_robots_tags for local file previews.
+        status, _, err_body = self._request(
+            "POST",
+            "/api/preview-fix",
+            body=json.dumps(
+                {
+                    "source": "file",
+                    "html": fetched_html,
+                    "description": "Summary",
+                    "page_url": "https://example.com/",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("local file", json.loads(err_body.decode("utf-8"))["error"].lower())
+
+        # Reject malformed x_robots_tags for URL previews.
+        status, _, err_body = self._request(
+            "POST",
+            "/api/preview-fix",
+            body=json.dumps(
+                {
+                    "source": "url",
+                    "html": fetched_html,
+                    "description": "Summary",
+                    "x_robots_tags": "noindex",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("x_robots_tags", json.loads(err_body.decode("utf-8"))["error"].lower())
+
+    def test_query_only_canonical_difference_and_indexability_preserved_in_preview(self) -> None:
+        fetched_html = (
+            '<!doctype html><html><head><title>Guide</title>'
+            '<link rel="canonical" href="https://example.com/docs/guide?canon_token=canon_secret">'
+            "</head><body><h1>Guide</h1></body></html>"
+        )
+        fake_result = FetchResult(
+            final_url="https://example.com/docs/guide?page_token=page_secret",
+            html=fetched_html,
+            redirects=1,
+            x_robots_tags=("googlebot: noindex",),
+        )
+        with mock.patch("clickseo.dashboard.fetch_html", return_value=fake_result):
+            status, _, body = self._request(
+                "POST",
+                "/api/audit-url",
+                body=json.dumps({"url": "https://example.com/start?ref=1"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(status, 200)
+        audit_data = json.loads(body.decode("utf-8"))
+        audit_by_code = {c["code"]: c for c in audit_data["checks"]}
+        self.assertEqual(audit_by_code["canonical_url"]["status"], "REVIEW")
+        self.assertIn("query string differs", (audit_by_code["canonical_url"]["detail"] or "").lower())
+        self.assertNotIn("page_secret", audit_by_code["canonical_url"]["detail"] or "")
+        self.assertNotIn("canon_secret", audit_by_code["canonical_url"]["detail"] or "")
+        self.assertEqual(audit_by_code["indexability"]["status"], "REVIEW")
+        self.assertIn("googlebot-only noindex", (audit_by_code["indexability"]["detail"] or "").lower())
+
+        # Preview re-audit with exact final_url + x_robots_tags preserves both REVIEW findings.
+        status, _, pbody = self._request(
+            "POST",
+            "/api/preview-fix",
+            body=json.dumps(
+                {
+                    "source": "url",
+                    "filename": audit_data["final_url"],
+                    "page_url": audit_data["final_url"],
+                    "x_robots_tags": audit_data["x_robots_tags"],
+                    "html": audit_data["html"],
+                    "description": "Added summary",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        pdata = json.loads(pbody.decode("utf-8"))
+        preview_by_code = {c["code"]: c for c in pdata["report"]["checks"]}
+        self.assertEqual(preview_by_code["missing_description"]["status"], "PASS")
+        self.assertEqual(preview_by_code["canonical_url"]["status"], "REVIEW")
+        self.assertIn("query string differs", (preview_by_code["canonical_url"]["detail"] or "").lower())
+        self.assertNotIn("page_secret", preview_by_code["canonical_url"]["detail"] or "")
+        self.assertNotIn("canon_secret", preview_by_code["canonical_url"]["detail"] or "")
+        self.assertEqual(preview_by_code["indexability"]["status"], "REVIEW")
+        self.assertEqual(
+            preview_by_code["indexability"]["detail"],
+            audit_by_code["indexability"]["detail"],
+        )
 
     def test_audit_url_omits_html_when_description_present(self) -> None:
         fetched_html = (
@@ -473,9 +635,11 @@ class TestDashboardServer(unittest.TestCase):
 
         self.assertEqual(status, 200)
         data = json.loads(body.decode("utf-8"))
-        self.assertEqual(data["passed"], 3)
+        self.assertEqual(data["passed"], 4)
         self.assertEqual(data["missing"], 0)
+        self.assertEqual(data["review"], 1)
         self.assertNotIn("html", data)
+        self.assertNotIn("x_robots_tags", data)
 
     def test_audit_url_validates_content_type_size_body_and_fetch_errors(self) -> None:
         status, _, body = self._request(

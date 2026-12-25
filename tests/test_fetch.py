@@ -12,6 +12,7 @@ from clickseo.fetch import (
     MAX_REDIRECTS,
     MAX_RESPONSE_BYTES,
     FetchError,
+    FetchResult,
     _PinnedHTTPSConnection,
     fetch_html,
     is_public_ip,
@@ -22,6 +23,15 @@ PUBLIC_IPV4 = "93.184.216.34"
 PUBLIC_IPV6 = "2606:2800:220:1:248:1893:25c8:1946"
 
 
+class _FakeHeaders:
+    def __init__(self, pairs: list[tuple[str, str]]) -> None:
+        self._pairs = pairs
+
+    def get_all(self, name: str) -> list[str]:
+        target = name.lower()
+        return [value for key, value in self._pairs if key.lower() == target]
+
+
 class _FakeResponse:
     def __init__(
         self,
@@ -30,10 +40,13 @@ class _FakeResponse:
         headers: dict[str, str] | None = None,
         chunks: list[bytes] | None = None,
         read_error: Exception | None = None,
+        raw_headers: list[tuple[str, str]] | None = None,
     ) -> None:
         self.status = status
         self.reason = reason
-        self._headers = {k.lower(): v for k, v in (headers or {}).items()}
+        pairs = list(raw_headers) if raw_headers is not None else list((headers or {}).items())
+        self._headers = {k.lower(): v for k, v in pairs}
+        self.headers = _FakeHeaders(pairs)
         self._chunks = list(chunks or [])
         self._read_error = read_error
 
@@ -459,6 +472,34 @@ class TestFetchHtmlOffline(unittest.TestCase):
         self.assertIn("tls", str(ctx.exception).lower())
 
 
+    def test_captures_repeated_x_robots_tag_headers(self) -> None:
+        html = "<!doctype html><html><head><title>Example</title></head><body><h1>Hi</h1></body></html>"
+        fake_conn = _FakeConn(
+            _FakeResponse(
+                status=200,
+                raw_headers=[
+                    ("Content-Type", "text/html; charset=utf-8"),
+                    ("X-Robots-Tag", "max-image-preview:large"),
+                    ("X-Robots-Tag", "googlebot: noindex"),
+                    ("X-Robots-Tag", "   "),
+                ],
+                chunks=[html.encode("utf-8")],
+            ),
+            sock=_FakeSocket(PUBLIC_IPV4),
+        )
+        with (
+            mock.patch("clickseo.fetch.socket.getaddrinfo", return_value=[_addrinfo(PUBLIC_IPV4)]),
+            mock.patch("clickseo.fetch.socket.socket", return_value=_FakeSocket()),
+            mock.patch("clickseo.fetch._PinnedHTTPSConnection", return_value=fake_conn),
+        ):
+            result = fetch_html("https://example.com/page")
+
+        self.assertEqual(
+            result.x_robots_tags,
+            ("max-image-preview:large", "googlebot: noindex"),
+        )
+
+
 class TestCliUrlMode(unittest.TestCase):
     def _run_main(self, args: list[str]) -> tuple[int, str, str]:
         stdout = io.StringIO()
@@ -468,9 +509,11 @@ class TestCliUrlMode(unittest.TestCase):
         return code, stdout.getvalue(), stderr.getvalue()
 
     def test_cli_url_reuses_audit_html_output_format(self) -> None:
-        fake_result = mock.Mock(
+        fake_result = FetchResult(
             final_url="https://example.com/",
             html="<!doctype html><html><head><title>Example</title></head><body><h1>Hello</h1></body></html>",
+            redirects=0,
+            x_robots_tags=(),
         )
         with mock.patch("clickseo.__main__.fetch_html", return_value=fake_result) as mock_fetch:
             code, stdout, stderr = self._run_main(["--url", "https://example.com/"])
@@ -482,7 +525,33 @@ class TestCliUrlMode(unittest.TestCase):
         self.assertIn("[PASS] Title", stdout)
         self.assertIn("[MISSING] Meta description", stdout)
         self.assertIn("[PASS] H1", stdout)
-        self.assertIn("Summary: 2 passed, 1 missing", stdout)
+        self.assertIn("[REVIEW] Canonical URL", stdout)
+        self.assertIn("[PASS] Indexability signals", stdout)
+        self.assertIn("No noindex detected", stdout)
+        self.assertIn("Summary: 3 passed, 1 missing, 1 to review", stdout)
+
+    def test_cli_url_reports_redirect_canonical_and_header_only_noindex(self) -> None:
+        fake_result = FetchResult(
+            final_url="https://example.com/docs/guide",
+            html=(
+                '<!doctype html><html><head><title>Guide</title>'
+                '<meta name="description" content="Docs">'
+                '<link rel="canonical" href="guide">'
+                "</head><body><h1>Guide</h1></body></html>"
+            ),
+            redirects=1,
+            x_robots_tags=("noindex, nofollow",),
+        )
+        with mock.patch("clickseo.__main__.fetch_html", return_value=fake_result):
+            code, stdout, stderr = self._run_main(["--url", "https://example.com/old"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertIn("[PASS] Canonical URL", stdout)
+        self.assertIn("Points to this page: https://example.com/docs/guide", stdout)
+        self.assertIn("[REVIEW] Indexability signals", stdout)
+        self.assertIn("X-Robots-Tag", stdout)
+        self.assertIn("Summary: 4 passed, 0 missing, 1 to review", stdout)
 
     def test_cli_url_prints_clear_error_on_fetch_failure(self) -> None:
         with mock.patch("clickseo.__main__.fetch_html", side_effect=FetchError("Non-public destination is not allowed.")):

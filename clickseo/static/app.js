@@ -89,10 +89,11 @@
   const downloadFixedBtn = document.getElementById("download-fixed-btn");
 
   const FILE_MODE_DESCRIPTION =
-    "Choose a local UTF-8 HTML file (up to 2 MiB) to check its title, meta description, and H1. Uploaded HTML is inspected as text only—never executed, rendered, or saved.";
-  const URL_MODE_DESCRIPTION = "Checks one page's HTML. JavaScript is not run.";
+    "Choose a local UTF-8 HTML file (up to 2 MiB) to check its title, meta description, H1, canonical URL, and indexability signals. Uploaded HTML is inspected as text only—never executed, rendered, or saved.";
+  const URL_MODE_DESCRIPTION =
+    "Checks one page's HTML and X-Robots-Tag headers. JavaScript is not run. Canonical targets are not fetched.";
   const SITE_MODE_DESCRIPTION =
-    "Checks linked pages on the same origin only (1–10 pages), not the entire site. Respects robots.txt and crawl delays. JavaScript is not run. Leaving this tab may not stop a crawl already running on the server.";
+    "Checks linked pages on the same origin only (1–10 pages), not the entire site. Respects robots.txt and crawl delays. Checks HTML and X-Robots-Tag headers without running JavaScript or fetching canonical targets. Leaving this tab may not stop a crawl already running on the server.";
 
   const MODE_ORDER = ["file", "url", "site"];
 
@@ -109,6 +110,8 @@
   let activeMode = "file";
   let lastAuditedHtml = null;
   let lastAuditedFilename = null;
+  let lastAuditedPageUrl = null;
+  let lastAuditedXRobotsTags = null;
   let auditRequestId = 0;
   let auditAbortController = null;
   let isAuditLoading = false;
@@ -122,9 +125,9 @@
   let currentSiteReportData = null;
 
   const SINGLE_REPORT_SCOPE =
-    "Read-only check of Title, Meta description, and H1 in the audited HTML. JavaScript is not executed.";
+    "Read-only check of Title, Meta description, H1, Canonical URL, and Indexability signals. JavaScript is not executed. Canonical targets are not fetched and indexing is not inferred from robots.txt.";
   const SITE_REPORT_SCOPE =
-    "Limited same-origin crawl (not a full-site audit). Checks server-returned HTML for Title, Meta description, and H1. JavaScript is not executed.";
+    "Limited same-origin crawl (not a full-site audit). Checks server-returned HTML and X-Robots-Tag headers for Title, Meta description, H1, Canonical URL, and Indexability signals. JavaScript is not executed, canonical targets are not fetched, and indexing is not inferred from robots.txt.";
 
   function stripControlChars(value) {
     return String(value || "").replace(/[\x00-\x1f\x7f]/g, "");
@@ -146,7 +149,7 @@
       parsed.password = "";
       return parsed.toString();
     } catch (_err) {
-      return cleaned.split(/[?#]/, 1)[0];
+      return cleaned.split(/[?#]/, 1)[0].replace(/(:\/\/)[^/?#@\s]+@/, "$1");
     }
   }
 
@@ -167,6 +170,26 @@
     return `${year}-${month}-${day}`;
   }
 
+  function statusClass(status, isPrint = false) {
+    if (status === "PASS") {
+      return isPrint ? "print-status print-status-pass" : "status-badge status-pass";
+    }
+    if (status === "REVIEW") {
+      return isPrint ? "print-status print-status-review" : "status-badge status-review";
+    }
+    return isPrint ? "print-status print-status-missing" : "status-badge status-missing";
+  }
+
+  function formatReportSummary(report) {
+    const parts = [`${report.passed} passed`, `${report.missing} missing`];
+    if (typeof report.review === "number" && report.review > 0) {
+      parts.push(`${report.review} to review`);
+    } else if (typeof report.review === "number") {
+      parts.push("0 to review");
+    }
+    return parts.join(", ");
+  }
+
   function renderCompactReportChecks(container, checks) {
     container.textContent = "";
     for (const check of checks) {
@@ -177,8 +200,7 @@
       label.textContent = stripControlChars(check.label);
 
       const status = document.createElement("span");
-      const isPass = check.status === "PASS";
-      status.className = isPass ? "print-status print-status-pass" : "print-status print-status-missing";
+      status.className = statusClass(check.status, true);
       status.textContent = check.status;
 
       item.append(label, status);
@@ -276,16 +298,16 @@
           const badgesRow = document.createElement("div");
           badgesRow.className = "print-site-check-badges";
           const fixes = [];
+          const details = [];
           for (const check of page.checks) {
-            const isPass = check.status === "PASS";
             const statusEl = document.createElement("span");
-            statusEl.className = isPass
-              ? "print-status print-status-pass"
-              : "print-status print-status-missing";
+            statusEl.className = statusClass(check.status, true);
             statusEl.textContent = `${stripControlChars(check.label)}: ${stripControlChars(check.status)}`;
             badgesRow.append(statusEl);
-            if (!isPass && check.fix) {
+            if (check.status === "MISSING" && check.fix) {
               fixes.push(`${stripControlChars(check.label)}: ${stripControlChars(check.fix)}`);
+            } else if (check.status === "REVIEW" && check.detail) {
+              details.push(`${stripControlChars(check.label)}: ${sanitizeReportError(check.detail)}`);
             }
           }
           card.append(badgesRow);
@@ -299,6 +321,17 @@
               fixList.append(li);
             }
             card.append(fixList);
+          }
+
+          if (details.length > 0) {
+            const detailList = document.createElement("ul");
+            detailList.className = "print-site-details";
+            for (const detailText of details) {
+              const li = document.createElement("li");
+              li.textContent = detailText;
+              detailList.append(li);
+            }
+            card.append(detailList);
           }
         }
 
@@ -393,7 +426,7 @@
       reportRedirectRow.hidden = false;
     }
 
-    const originalSummary = `${currentReportData.passed} passed, ${currentReportData.missing} missing`;
+    const originalSummary = formatReportSummary(currentReportData);
     reportSummary.textContent = originalSummary;
 
     reportChecks.textContent = "";
@@ -409,12 +442,18 @@
       label.textContent = stripControlChars(check.label);
 
       const status = document.createElement("span");
-      const isPass = check.status === "PASS";
-      status.className = isPass ? "print-status print-status-pass" : "print-status print-status-missing";
+      status.className = statusClass(check.status, true);
       status.textContent = check.status;
 
       head.append(label, status);
       item.append(head);
+
+      if (check.detail) {
+        const detail = document.createElement("p");
+        detail.className = "print-check-detail print-wrap";
+        detail.textContent = sanitizeReportError(check.detail);
+        item.append(detail);
+      }
 
       if (check.fix) {
         const fix = document.createElement("p");
@@ -432,8 +471,7 @@
       ).trim();
       reportBeforeSummary.textContent = originalSummary;
       renderCompactReportChecks(reportBeforeChecks, currentReportData.checks);
-      reportAfterSummary.textContent =
-        `${currentPreviewReportData.passed} passed, ${currentPreviewReportData.missing} missing`;
+      reportAfterSummary.textContent = formatReportSummary(currentPreviewReportData);
       renderCompactReportChecks(reportAfterChecks, currentPreviewReportData.checks);
       reportPreviewSection.hidden = false;
     } else {
@@ -458,7 +496,7 @@
   }
 
   function showError(target, message) {
-    target.textContent = message;
+    target.textContent = sanitizeReportError(message);
     target.hidden = false;
   }
 
@@ -560,6 +598,8 @@
     cancelPendingAudit();
     lastAuditedHtml = null;
     lastAuditedFilename = null;
+    lastAuditedPageUrl = null;
+    lastAuditedXRobotsTags = null;
     clearReportState();
     clearSiteResults();
 
@@ -636,6 +676,13 @@
     missBadge.textContent = `${report.missing} missing`;
 
     container.append(passBadge, missBadge);
+
+    if (typeof report.review === "number") {
+      const reviewBadge = document.createElement("span");
+      reviewBadge.className = "count-badge count-review";
+      reviewBadge.textContent = `${report.review} to review`;
+      container.append(reviewBadge);
+    }
   }
 
   function renderChecks(container, checks) {
@@ -652,12 +699,18 @@
       label.textContent = check.label;
 
       const status = document.createElement("span");
-      const isPass = check.status === "PASS";
-      status.className = isPass ? "status-badge status-pass" : "status-badge status-missing";
+      status.className = statusClass(check.status, false);
       status.textContent = check.status;
 
       head.append(label, status);
       item.append(head);
+
+      if (check.detail) {
+        const detail = document.createElement("p");
+        detail.className = "check-detail";
+        detail.textContent = sanitizeReportError(check.detail);
+        item.append(detail);
+      }
 
       if (check.fix) {
         const fix = document.createElement("p");
@@ -692,8 +745,18 @@
     }
   }
 
-  function renderAuditSuccess(displayTarget, payload, cachedHtml, metaText, source, redirects = 0) {
-    resultFilename.textContent = displayTarget;
+  function renderAuditSuccess(
+    displayTarget,
+    payload,
+    cachedHtml,
+    metaText,
+    source,
+    redirects = 0,
+    pageUrl = null,
+    xRobotsTags = null
+  ) {
+    resultFilename.textContent =
+      source === "url" ? sanitizeReportUrl(displayTarget) : displayTarget;
     if (metaText) {
       resultMeta.textContent = metaText;
       resultMeta.hidden = false;
@@ -712,10 +775,12 @@
       redirects,
       passed: payload.passed,
       missing: payload.missing,
+      review: typeof payload.review === "number" ? payload.review : undefined,
       checks: payload.checks.map((check) => ({
         code: check.code,
         label: check.label,
         status: check.status,
+        detail: check.detail || null,
         fix: check.fix || null,
       })),
     };
@@ -732,12 +797,17 @@
       if (typeof cachedHtml === "string") {
         lastAuditedHtml = cachedHtml;
         lastAuditedFilename = displayTarget;
+        lastAuditedPageUrl = source === "url" ? pageUrl : null;
+        lastAuditedXRobotsTags =
+          source === "url" && Array.isArray(xRobotsTags) ? xRobotsTags.slice() : null;
         previewUnavailableNote.textContent = "";
         previewUnavailableNote.hidden = true;
         previewForm.hidden = false;
       } else {
         lastAuditedHtml = null;
         lastAuditedFilename = null;
+        lastAuditedPageUrl = null;
+        lastAuditedXRobotsTags = null;
         previewUnavailableNote.textContent = PREVIEW_UNAVAILABLE_MESSAGE;
         previewUnavailableNote.hidden = false;
         previewForm.hidden = true;
@@ -745,6 +815,11 @@
     } else {
       lastAuditedHtml = typeof cachedHtml === "string" ? cachedHtml : null;
       lastAuditedFilename = lastAuditedHtml !== null ? displayTarget : null;
+      lastAuditedPageUrl = source === "url" && lastAuditedHtml !== null ? pageUrl : null;
+      lastAuditedXRobotsTags =
+        source === "url" && lastAuditedHtml !== null && Array.isArray(xRobotsTags)
+          ? xRobotsTags.slice()
+          : null;
       previewSection.hidden = true;
       previewUnavailableNote.textContent = "";
       previewUnavailableNote.hidden = true;
@@ -919,8 +994,18 @@
         ? `Final URL after ${redirects} redirect${redirects === 1 ? "" : "s"}`
         : "Final audited URL";
     const cachedHtml = typeof payload.html === "string" ? payload.html : null;
+    const xRobotsTags = Array.isArray(payload.x_robots_tags) ? payload.x_robots_tags : [];
 
-    renderAuditSuccess(finalUrl, payload, cachedHtml, metaText, "url", redirects);
+    renderAuditSuccess(
+      finalUrl,
+      payload,
+      cachedHtml,
+      metaText,
+      "url",
+      redirects,
+      finalUrl,
+      xRobotsTags
+    );
 
     if (requestId === auditRequestId) {
       isAuditLoading = false;
@@ -939,7 +1024,7 @@
   }
 
   function renderSiteAuditSuccess(payload) {
-    siteResultUrl.textContent = stripControlChars(payload.start_url || "");
+    siteResultUrl.textContent = sanitizeReportUrl(payload.start_url || "");
     if (typeof payload.crawl_delay === "number" && payload.crawl_delay > 0) {
       siteResultMeta.textContent = `Crawl delay respected: ${payload.crawl_delay}s`;
       siteResultMeta.hidden = false;
@@ -967,7 +1052,7 @@
       siteSkippedSummary.hidden = true;
     }
 
-    siteCoverageBanner.textContent = stripControlChars(payload.coverage_message || "");
+    siteCoverageBanner.textContent = sanitizeReportError(payload.coverage_message || "");
     siteCoverageBanner.className = payload.coverage_partial ? "alert alert-warn" : "alert alert-info";
     siteCoverageBanner.hidden = !siteCoverageBanner.textContent;
 
@@ -981,7 +1066,7 @@
 
       const urlText = document.createElement("span");
       urlText.className = "site-page-url";
-      urlText.textContent = stripControlChars(page.url || "");
+      urlText.textContent = sanitizeReportUrl(page.url || "");
 
       const isFailed = page.status === "failed";
       const pageBadge = renderSiteBadge(
@@ -995,22 +1080,24 @@
       if (isFailed) {
         const errText = document.createElement("p");
         errText.className = "check-fix";
-        errText.textContent = `Error: ${stripControlChars(page.error || "Request failed.")}`;
+        errText.textContent = `Error: ${sanitizeReportError(page.error || "Request failed.")}`;
         item.append(errText);
       } else if (Array.isArray(page.checks)) {
         const checksRow = document.createElement("div");
         checksRow.className = "site-page-checks";
         const fixes = [];
+        const details = [];
         for (const check of page.checks) {
-          const isPass = check.status === "PASS";
           checksRow.append(
             renderSiteBadge(
-              isPass ? "status-badge status-pass" : "status-badge status-missing",
+              statusClass(check.status, false),
               `${stripControlChars(check.label)}: ${stripControlChars(check.status)}`
             )
           );
-          if (!isPass && check.fix) {
+          if (check.status === "MISSING" && check.fix) {
             fixes.push(`${stripControlChars(check.label)}: ${stripControlChars(check.fix)}`);
+          } else if (check.status === "REVIEW" && check.detail) {
+            details.push(`${stripControlChars(check.label)}: ${sanitizeReportError(check.detail)}`);
           }
         }
         item.append(checksRow);
@@ -1024,6 +1111,17 @@
             fixList.append(fixItem);
           }
           item.append(fixList);
+        }
+
+        if (details.length > 0) {
+          const detailList = document.createElement("ul");
+          detailList.className = "site-page-details";
+          for (const detailText of details) {
+            const detailItem = document.createElement("li");
+            detailItem.textContent = detailText;
+            detailList.append(detailItem);
+          }
+          item.append(detailList);
         }
       }
 
@@ -1056,6 +1154,7 @@
               code: check.code,
               label: check.label,
               status: check.status,
+              detail: check.detail || null,
               fix: check.fix || null,
             }))
           : [],
@@ -1217,15 +1316,25 @@
     previewFixBtn.textContent = "Previewing…";
 
     try {
+      const requestBody = {
+        source: requestMode,
+        filename: lastAuditedFilename,
+        html: lastAuditedHtml,
+        description: descriptionInput.value,
+      };
+      if (requestMode === "url") {
+        if (typeof lastAuditedPageUrl === "string" && lastAuditedPageUrl.length > 0) {
+          requestBody.page_url = lastAuditedPageUrl;
+        }
+        if (Array.isArray(lastAuditedXRobotsTags)) {
+          requestBody.x_robots_tags = lastAuditedXRobotsTags;
+        }
+      }
+
       const response = await fetch("/api/preview-fix", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          source: requestMode,
-          filename: lastAuditedFilename,
-          html: lastAuditedHtml,
-          description: descriptionInput.value,
-        }),
+        body: JSON.stringify(requestBody),
         signal: controller.signal,
       });
 
@@ -1249,10 +1358,12 @@
         description: descriptionInput.value,
         passed: payload.report.passed,
         missing: payload.report.missing,
+        review: typeof payload.report.review === "number" ? payload.report.review : undefined,
         checks: payload.report.checks.map((check) => ({
           code: check.code,
           label: check.label,
           status: check.status,
+          detail: check.detail || null,
         })),
       };
       renderPrintReport();
@@ -1272,14 +1383,26 @@
         approvedDownloadFilename = payload.download_filename;
         downloadControls.hidden = false;
 
-        const remaining = Array.isArray(payload.report.checks)
+        const remainingMissing = Array.isArray(payload.report.checks)
           ? payload.report.checks
               .filter((check) => check.status === "MISSING")
               .map((check) => check.label)
           : [];
-        if (remaining.length > 0) {
+        const reviewItems = Array.isArray(payload.report.checks)
+          ? payload.report.checks
+              .filter((check) => check.status === "REVIEW")
+              .map((check) => check.label)
+          : [];
+        const notes = [];
+        if (remainingMissing.length > 0) {
+          notes.push(`Remaining missing fields in the fixed copy: ${remainingMissing.join(", ")}.`);
+        }
+        if (reviewItems.length > 0) {
+          notes.push(`Items to review: ${reviewItems.join(", ")}.`);
+        }
+        if (notes.length > 0) {
           downloadRemainingIssues.textContent =
-            `Remaining issues in the fixed copy: ${remaining.join(", ")}. Only the missing meta description was added.`;
+            `${notes.join(" ")} Only the missing meta description was added.`;
           downloadRemainingIssues.hidden = false;
         }
         updateDownloadButtonState();
