@@ -131,6 +131,26 @@
         </div>
 
         <ul id="preview-checks" class="check-list"></ul>
+
+        <div id="download-section" class="download-section" hidden>
+          <div id="download-unavailable-note" class="alert alert-info" role="status" hidden></div>
+
+          <div id="download-controls" class="download-controls" hidden>
+            <div id="download-remaining-issues" class="alert alert-warn" role="status" hidden></div>
+
+            <label class="approval-label" for="approval-checkbox">
+              <input id="approval-checkbox" type="checkbox">
+              <span>I confirm the client approved this change.</span>
+            </label>
+            <p class="approval-note">
+              This is self-confirmation only—ClickSEO does not verify client approval.
+            </p>
+
+            <button id="download-fixed-btn" class="btn btn-primary" type="button" disabled>
+              Download fixed HTML
+            </button>
+          </div>
+        </div>
       </div>
     </section>
   </main>

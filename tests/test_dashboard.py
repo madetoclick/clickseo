@@ -6,13 +6,16 @@ from pathlib import Path
 
 from unittest import mock
 
+from clickseo.audit import audit_html
 from clickseo.dashboard import (
     HOST,
     MAX_INPUT_BYTES,
     MAX_URL_REQUEST_BYTES,
     PORT,
+    build_fixed_filename,
     create_server,
     inject_meta_description,
+    prepare_meta_description_preview,
     sanitize_filename,
 )
 from clickseo.fetch import FetchError, FetchResult
@@ -28,6 +31,58 @@ class TestDashboardHelpers(unittest.TestCase):
         self.assertEqual(sanitize_filename(r"C:\secret\page.html"), "page.html")
         self.assertEqual(sanitize_filename("dir%2Fdemo.html\r\n"), "demo.html")
         self.assertEqual(sanitize_filename(None), "uploaded.html")
+
+    def test_build_fixed_filename_is_safe_and_ends_with_fixed_html(self) -> None:
+        self.assertEqual(build_fixed_filename("demo.html"), "demo-fixed.html")
+        self.assertEqual(build_fixed_filename("My Page.HTM"), "My-Page-fixed.html")
+        self.assertEqual(build_fixed_filename("../../secret/report:1?.html"), "report-1-fixed.html")
+        self.assertEqual(build_fixed_filename("..."), "page-fixed.html")
+        self.assertEqual(build_fixed_filename(None), "uploaded-fixed.html")
+
+    def test_prepare_preview_replaces_empty_tag_and_prevents_duplicates(self) -> None:
+        html_empty_tag = (
+            "<!doctype html><html><head>\n"
+            '  <title>T</title>\n  <meta name="description" content="   ">\n'
+            "</head><body><h1>H</h1><!-- keep --></body></html>"
+        )
+        updated, tag, safe, reason = prepare_meta_description_preview(html_empty_tag, "Fresh summary")
+        self.assertTrue(safe)
+        self.assertIsNone(reason)
+        self.assertEqual(updated.count('name="description"'), 1)
+        self.assertIn(tag, updated)
+        self.assertIn("<!-- keep -->", updated)
+        self.assertEqual(audit_html(updated), [])
+
+        html_existing = (
+            '<!doctype html><html><head><title>T</title><meta name="description" content="Already here">'
+            "</head><body><h1>H</h1></body></html>"
+        )
+        unchanged, _, safe, reason = prepare_meta_description_preview(html_existing, "New")
+        self.assertFalse(safe)
+        self.assertIn("duplicate", (reason or "").lower())
+        self.assertEqual(unchanged, html_existing)
+
+        html_multiple = (
+            '<!doctype html><html><head><title>T</title><meta name="description">'
+            '<meta name="DESCRIPTION" content=""></head><body><h1>H</h1></body></html>'
+        )
+        unchanged_multi, _, safe, reason = prepare_meta_description_preview(html_multiple, "New")
+        self.assertFalse(safe)
+        self.assertIn("multiple", (reason or "").lower())
+        self.assertEqual(unchanged_multi, html_multiple)
+
+        html_multi_head = (
+            "<!doctype html><html><head><title>T</title></head><head></head><body><h1>H</h1></body></html>"
+        )
+        unchanged_head, _, safe, reason = prepare_meta_description_preview(html_multi_head, "New")
+        self.assertFalse(safe)
+        self.assertIn("multiple <head>", (reason or "").lower())
+        self.assertEqual(unchanged_head, html_multi_head)
+
+        html_no_head = "<!doctype html><html><body><h1>H</h1></body></html>"
+        _, _, safe, reason = prepare_meta_description_preview(html_no_head, "New")
+        self.assertFalse(safe)
+        self.assertIn("no <head>", (reason or "").lower())
 
     def test_inject_meta_description_handles_missing_and_self_closing_head(self) -> None:
         updated_missing, tag = inject_meta_description(
@@ -215,7 +270,86 @@ class TestDashboardServer(unittest.TestCase):
         )
         self.assertEqual(data["report"]["passed"], 3)
         self.assertEqual(data["report"]["missing"], 0)
+        self.assertTrue(data["downloadable"])
+        self.assertEqual(data["download_filename"], "demo-fixed.html")
+        self.assertIn(data["meta_tag"], data["fixed_html"])
+        self.assertEqual(data["fixed_html"].count('name="description"'), 1)
+        self.assertIn("Welcome to ClickSEO", data["fixed_html"])
+        self.assertEqual(audit_html(data["fixed_html"]), [])
         self.assertEqual(demo_path.read_text(encoding="utf-8"), original_text)
+
+    def test_preview_fix_excludes_url_mode_and_reports_remaining_issues(self) -> None:
+        html_no_h1 = "<!doctype html><html><head><title>Only title</title></head><body><p>Body</p></body></html>"
+
+        # URL mode stays preview-only even when the HTML is fixable.
+        url_payload = json.dumps(
+            {
+                "source": "url",
+                "filename": "https://example.com/",
+                "html": html_no_h1,
+                "description": "Summary",
+            }
+        ).encode("utf-8")
+        status, _, body = self._request(
+            "POST",
+            "/api/preview-fix",
+            body=url_payload,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        url_data = json.loads(body.decode("utf-8"))
+        self.assertFalse(url_data["downloadable"])
+        self.assertNotIn("fixed_html", url_data)
+        self.assertIn("preview-only", url_data["download_reason"].lower())
+
+        # File mode returns exact fixed HTML and still reports missing H1.
+        file_payload = json.dumps(
+            {
+                "source": "file",
+                "filename": "landing.html",
+                "html": html_no_h1,
+                "description": "Summary",
+            }
+        ).encode("utf-8")
+        status, _, body = self._request(
+            "POST",
+            "/api/preview-fix",
+            body=file_payload,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        file_data = json.loads(body.decode("utf-8"))
+        self.assertTrue(file_data["downloadable"])
+        self.assertEqual(file_data["download_filename"], "landing-fixed.html")
+        self.assertEqual(audit_html(file_data["fixed_html"]), ["missing_h1"])
+        self.assertEqual(file_data["report"]["passed"], 2)
+        self.assertEqual(file_data["report"]["missing"], 1)
+
+    def test_preview_fix_blocks_download_when_unsafe_or_invalid_source(self) -> None:
+        unsafe_html = (
+            '<!doctype html><html><head><title>T</title><meta name="description" content="Existing">'
+            "</head><body><h1>H</h1></body></html>"
+        )
+        status, _, body = self._request(
+            "POST",
+            "/api/preview-fix",
+            body=json.dumps({"filename": "dup.html", "html": unsafe_html, "description": "New"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertFalse(data["downloadable"])
+        self.assertNotIn("fixed_html", data)
+        self.assertIn("duplicate", data["download_reason"].lower())
+
+        status, _, body = self._request(
+            "POST",
+            "/api/preview-fix",
+            body=json.dumps({"source": "other", "html": unsafe_html, "description": "New"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("source", json.loads(body.decode("utf-8"))["error"].lower())
 
     def test_preview_fix_with_whitespace_description_stays_missing(self) -> None:
         html = "<!doctype html><html><head><title>T</title></head><body><h1>H</h1></body></html>"
