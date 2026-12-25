@@ -141,6 +141,9 @@ class TestDashboardServer(unittest.TestCase):
         self.assertIn("Content-Security-Policy".lower(), headers)
         self.assertEqual(headers.get("x-content-type-options"), "nosniff")
         self.assertIn('id="preview-fix-btn" class="btn btn-secondary" type="submit" disabled', html)
+        self.assertIn('id="print-report-btn"', html)
+        self.assertIn('id="print-report"', html)
+        self.assertIn("Proposed fix — not applied", html)
 
         status, _, css_body = self._request("GET", "/static/styles.css")
         css = css_body.decode("utf-8").lower()
@@ -148,6 +151,8 @@ class TestDashboardServer(unittest.TestCase):
         self.assertIn("#ff4549", css)
         self.assertIn("white-space: pre-wrap;", css)
         self.assertIn("overflow-wrap: anywhere;", css)
+        self.assertIn("@media print", css)
+        self.assertIn("size: a4;", css)
 
         status, _, js_body = self._request("GET", "/static/app.js")
         js = js_body.decode("utf-8")
@@ -155,6 +160,8 @@ class TestDashboardServer(unittest.TestCase):
         self.assertIn("/api/audit", js)
         self.assertIn("previewRequestId", js)
         self.assertIn("AbortController", js)
+        self.assertIn("sanitizeReportUrl", js)
+        self.assertIn("window.print", js)
 
         status, _, _ = self._request("GET", "/unknown")
         self.assertEqual(status, 404)
