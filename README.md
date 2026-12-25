@@ -4,7 +4,7 @@
 
 ClickSEO is a local-first toolkit for auditing local HTML files or a single public HTTP(S) page for basic technical SEO elements. It provides a command-line tool and a local web dashboard sharing `clickseo.audit.audit_html` and `clickseo.fetch.fetch_html`.
 
-> **Project status:** Early development. Local UTF-8 HTML auditing (CLI and dashboard), single-page public HTTP(S) URL auditing (CLI and dashboard), and a limited CLI multi-page site audit (`--site`, 1–10 pages) are implemented for title, meta description, and H1. Production releases and automatic fixes are not yet available.
+> **Project status:** Early development. Local UTF-8 HTML auditing, single-page public HTTP(S) URL auditing, and limited multi-page same-origin site audits (`1–10` pages) are implemented in both the CLI and the local dashboard for title, meta description, and H1. Production releases and automatic fixes are not yet available.
 
 ## Requirements
 
@@ -71,7 +71,7 @@ URL audit limits and safety checks:
 - **Timeout:** A 10-second timeout is applied as a **best-effort** limit across socket connection, redirects, and reads—not a hard wall-clock limit, because DNS resolution (`socket.getaddrinfo`) can exceed it.
 - **Errors:** Unsupported URLs, non-public destinations, HTTP errors, invalid content/encoding/UTF-8, oversized responses, TLS errors, and timeouts print an error to `stderr` and exit with code `1`.
 
-### Multi-page site audit (CLI only, limited crawl)
+### Multi-page site audit (limited crawl)
 
 Run a bounded, breadth-first, same-origin audit of up to 10 pages (default `10`, valid range `1`–`10`, including the start page):
 
@@ -96,9 +96,10 @@ Start the dashboard server:
 
 Open `http://127.0.0.1:8765` in your browser. The server binds only to `127.0.0.1:8765`, requires the expected local `Host` header, rejects cross-origin requests, and does not enable CORS.
 
-- **Two audit modes:** Use the **HTML file** / **Website URL** toggle (defaults to **HTML file**). Switching modes, editing the URL, selecting a new file, or starting a new audit clears the previous report, preview, and cached HTML and cancels any pending request.
+- **Three audit modes:** Use the **HTML file** / **Website URL** / **Website crawl** toggle (defaults to **HTML file**). Switching modes, editing inputs, starting a new audit, or encountering an error clears previous results, preview, print report, and cached HTML and cancels any pending browser request.
 - **HTML file mode:** Accepts local UTF-8 HTML files up to 2 MiB sent as raw bytes to `POST /api/audit`. Server-side file paths are not accepted. If a selected file changes on disk and cannot be read, the dashboard clears the previous result and prompts you to choose the file again before rerunning the audit.
 - **Website URL mode:** Sends a bounded JSON body (`{"url": "..."}`, up to 8 KiB) to `POST /api/audit-url`, reusing `clickseo.fetch.fetch_html()` and `audit_html()` with the same URL, public-destination, redirect (including blocking HTTPS-to-HTTP downgrades), 2 MiB response, UTF-8, and best-effort 10-second timeout limits listed above. Browser cookies and credentials are not forwarded. The dashboard checks one page's server-returned HTML without executing JavaScript and displays the final URL after any allowed redirects.
+- **Website crawl mode:** Sends a bounded JSON body (`{"url": "...", "max_pages": 1..10}`, up to 8 KiB, default `10`) to `POST /api/audit-site`, reusing `clickseo.crawl.crawl_site()` with all existing `robots.txt`, pacing, redirect, and network protections. Only one active crawl is allowed per server (`409 Conflict` if another is running), raw HTML is never returned, and leaving the tab may not stop a crawl already running on the server. Shows audited/skipped/failed totals, attempts vs. limit, skipped reasons, explicit partial-coverage messaging, and per-page Title, Meta description, and H1 results (or failure reason). Fix preview, download, and PDF controls are hidden in crawl mode (multi-page PDF export is not yet implemented).
 - **Read-only inspection:** HTML is inspected as text only—never executed, rendered, or saved to disk.
 - **Meta description preview:** When a meta description is missing, you can enter a proposed description and click **Preview fix**. The dashboard displays the escaped `<meta name="description" content="...">` tag and re-audits a temporary in-memory copy separately from the original audit. For URL audits, the preview reuses the exact HTML returned by the successful audit without fetching the URL again (if that HTML is unavailable, the dashboard explains why while keeping the audit results visible). Original files and websites are never modified or saved.
 - **Approval-gated HTML download (uploaded files only):** After a successful meta description preview where the description check passes and the fix can be applied safely without duplicating tags (a single `<head>` with zero or one empty/missing-content description tag), you can check **"I confirm the client approved this change."** to enable **Download fixed HTML**. This downloads a separate UTF-8 copy ending in `-fixed.html` using the exact HTML from the preview—never modifying the original file or writing to disk on the server. Remaining issues (such as a missing title or H1) are shown before download. This checkbox is **self-confirmation only**; ClickSEO does not verify client approval. Editing the description, switching modes, starting a new audit/preview, or encountering an error clears confirmation and invalidates the download. **Website URL mode stays preview-only.**
@@ -127,9 +128,9 @@ Run the full test suite:
 - [x] Title, meta description, and H1 checks for local UTF-8 HTML files
 - [x] Local web dashboard and command-line interface sharing one audit engine
 - [x] Single-page public URL audit in both the CLI (`--url`) and the dashboard
-- [x] Limited multi-page same-origin site audit in the CLI (`--site`, 1–10 pages)
+- [x] Limited multi-page same-origin site audit in both the CLI (`--site`, 1–10 pages) and the dashboard (**Website crawl**)
 - [x] Automated tests and initial usage documentation
-- [ ] Broader site crawling and page discovery (beyond the 10-page CLI limit)
+- [ ] Multi-page PDF export and broader site crawling (beyond the 10-page limit)
 - [ ] Canonical and indexability checks
 - [ ] Broken link detection
 - [ ] Sitemap and robots.txt generation

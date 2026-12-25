@@ -3,16 +3,29 @@
 
   const modeFileBtn = document.getElementById("mode-file-btn");
   const modeUrlBtn = document.getElementById("mode-url-btn");
+  const modeSiteBtn = document.getElementById("mode-site-btn");
   const modeDescription = document.getElementById("mode-description");
   const filePanel = document.getElementById("file-panel");
   const urlPanel = document.getElementById("url-panel");
+  const sitePanel = document.getElementById("site-panel");
 
   const auditForm = document.getElementById("audit-form");
   const fileInput = document.getElementById("html-file");
   const urlInput = document.getElementById("url-input");
+  const siteUrlInput = document.getElementById("site-url-input");
+  const siteMaxPagesInput = document.getElementById("site-max-pages-input");
   const selectedFileLabel = document.getElementById("selected-file-label");
   const runAuditBtn = document.getElementById("run-audit-btn");
+  const crawlStatusBanner = document.getElementById("crawl-status-banner");
   const errorBanner = document.getElementById("error-banner");
+
+  const siteResultsSection = document.getElementById("site-results-section");
+  const siteResultUrl = document.getElementById("site-result-url");
+  const siteResultMeta = document.getElementById("site-result-meta");
+  const siteResultCounts = document.getElementById("site-result-counts");
+  const siteSkippedSummary = document.getElementById("site-skipped-summary");
+  const siteCoverageBanner = document.getElementById("site-coverage-banner");
+  const siteResultPages = document.getElementById("site-result-pages");
 
   const resultsSection = document.getElementById("results-section");
   const resultFilename = document.getElementById("result-filename");
@@ -59,6 +72,10 @@
   const FILE_MODE_DESCRIPTION =
     "Choose a local UTF-8 HTML file (up to 2 MiB) to check its title, meta description, and H1. Uploaded HTML is inspected as text only—never executed, rendered, or saved.";
   const URL_MODE_DESCRIPTION = "Checks one page's HTML. JavaScript is not run.";
+  const SITE_MODE_DESCRIPTION =
+    "Checks linked pages on the same origin only (1–10 pages), not the entire site. Respects robots.txt and crawl delays. JavaScript is not run. Leaving this tab may not stop a crawl already running on the server.";
+
+  const MODE_ORDER = ["file", "url", "site"];
 
   const FILE_CHANGED_MESSAGE =
     "This file may have changed. Choose it again, then run the audit.";
@@ -294,6 +311,25 @@
     renderPrintReport();
   }
 
+  function clearCrawlStatus() {
+    crawlStatusBanner.textContent = "";
+    crawlStatusBanner.hidden = true;
+  }
+
+  function clearSiteResults() {
+    siteResultsSection.hidden = true;
+    siteResultUrl.textContent = "";
+    siteResultMeta.textContent = "";
+    siteResultMeta.hidden = true;
+    siteResultCounts.textContent = "";
+    siteSkippedSummary.textContent = "";
+    siteSkippedSummary.hidden = true;
+    siteCoverageBanner.textContent = "";
+    siteCoverageBanner.hidden = true;
+    siteCoverageBanner.className = "alert alert-info";
+    siteResultPages.textContent = "";
+  }
+
   function cancelPendingAudit() {
     auditRequestId += 1;
     if (auditAbortController) {
@@ -301,6 +337,7 @@
       auditAbortController = null;
     }
     isAuditLoading = false;
+    clearCrawlStatus();
     runAuditBtn.disabled = false;
     runAuditBtn.textContent = "Run audit";
   }
@@ -310,6 +347,7 @@
     lastAuditedHtml = null;
     lastAuditedFilename = null;
     clearReportState();
+    clearSiteResults();
 
     resultsSection.hidden = true;
     resultFilename.textContent = "";
@@ -328,24 +366,36 @@
   }
 
   function setMode(nextMode, moveFocus = false) {
-    if (nextMode !== "file" && nextMode !== "url") {
+    if (!MODE_ORDER.includes(nextMode)) {
       return;
     }
     const modeChanged = activeMode !== nextMode;
     activeMode = nextMode;
 
-    const isFile = activeMode === "file";
-    modeFileBtn.setAttribute("aria-selected", isFile ? "true" : "false");
-    modeFileBtn.tabIndex = isFile ? 0 : -1;
-    modeFileBtn.className = isFile ? "mode-tab is-active" : "mode-tab";
+    const tabMap = {
+      file: modeFileBtn,
+      url: modeUrlBtn,
+      site: modeSiteBtn,
+    };
+    for (const mode of MODE_ORDER) {
+      const btn = tabMap[mode];
+      const active = activeMode === mode;
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.tabIndex = active ? 0 : -1;
+      btn.className = active ? "mode-tab is-active" : "mode-tab";
+    }
 
-    modeUrlBtn.setAttribute("aria-selected", isFile ? "false" : "true");
-    modeUrlBtn.tabIndex = isFile ? -1 : 0;
-    modeUrlBtn.className = isFile ? "mode-tab" : "mode-tab is-active";
+    filePanel.hidden = activeMode !== "file";
+    urlPanel.hidden = activeMode !== "url";
+    sitePanel.hidden = activeMode !== "site";
 
-    filePanel.hidden = !isFile;
-    urlPanel.hidden = isFile;
-    modeDescription.textContent = isFile ? FILE_MODE_DESCRIPTION : URL_MODE_DESCRIPTION;
+    if (activeMode === "file") {
+      modeDescription.textContent = FILE_MODE_DESCRIPTION;
+    } else if (activeMode === "url") {
+      modeDescription.textContent = URL_MODE_DESCRIPTION;
+    } else {
+      modeDescription.textContent = SITE_MODE_DESCRIPTION;
+    }
 
     if (modeChanged) {
       clearError(errorBanner);
@@ -353,7 +403,7 @@
     }
 
     if (moveFocus) {
-      const target = isFile ? modeFileBtn : modeUrlBtn;
+      const target = tabMap[activeMode];
       if (target && typeof target.focus === "function") {
         target.focus();
       }
@@ -412,15 +462,19 @@
   }
 
   function handleTabKeydown(event) {
-    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+    const idx = MODE_ORDER.indexOf(activeMode);
+    if (event.key === "ArrowRight") {
       event.preventDefault();
-      setMode(activeMode === "file" ? "url" : "file", true);
+      setMode(MODE_ORDER[(idx + 1) % MODE_ORDER.length], true);
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      setMode(MODE_ORDER[(idx - 1 + MODE_ORDER.length) % MODE_ORDER.length], true);
     } else if (event.key === "Home") {
       event.preventDefault();
-      setMode("file", true);
+      setMode(MODE_ORDER[0], true);
     } else if (event.key === "End") {
       event.preventDefault();
-      setMode("url", true);
+      setMode(MODE_ORDER[MODE_ORDER.length - 1], true);
     }
   }
 
@@ -663,10 +717,193 @@
     }
   }
 
+  function renderSiteBadge(className, text) {
+    const badge = document.createElement("span");
+    badge.className = className;
+    badge.textContent = text;
+    return badge;
+  }
+
+  function renderSiteAuditSuccess(payload) {
+    siteResultUrl.textContent = stripControlChars(payload.start_url || "");
+    if (typeof payload.crawl_delay === "number" && payload.crawl_delay > 0) {
+      siteResultMeta.textContent = `Crawl delay respected: ${payload.crawl_delay}s`;
+      siteResultMeta.hidden = false;
+    } else {
+      siteResultMeta.textContent = "";
+      siteResultMeta.hidden = true;
+    }
+
+    siteResultCounts.textContent = "";
+    siteResultCounts.append(
+      renderSiteBadge("count-badge count-pass", `${payload.audited} audited`),
+      renderSiteBadge("count-badge count-neutral", `${payload.skipped} skipped`),
+      renderSiteBadge("count-badge count-miss", `${payload.failed} failed`),
+      renderSiteBadge("count-badge count-neutral", `${payload.attempts}/${payload.max_pages} attempts`)
+    );
+
+    if (Array.isArray(payload.skipped_reasons) && payload.skipped_reasons.length > 0) {
+      const parts = payload.skipped_reasons.map(
+        (entry) => `${entry.count} ${stripControlChars(entry.label || entry.reason)}`
+      );
+      siteSkippedSummary.textContent = `Skipped breakdown: ${parts.join(", ")}`;
+      siteSkippedSummary.hidden = false;
+    } else {
+      siteSkippedSummary.textContent = "";
+      siteSkippedSummary.hidden = true;
+    }
+
+    siteCoverageBanner.textContent = stripControlChars(payload.coverage_message || "");
+    siteCoverageBanner.className = payload.coverage_partial ? "alert alert-warn" : "alert alert-info";
+    siteCoverageBanner.hidden = !siteCoverageBanner.textContent;
+
+    siteResultPages.textContent = "";
+    for (const page of payload.pages) {
+      const item = document.createElement("li");
+      item.className = "check-item";
+
+      const head = document.createElement("div");
+      head.className = "check-item-head";
+
+      const urlText = document.createElement("span");
+      urlText.className = "site-page-url";
+      urlText.textContent = stripControlChars(page.url || "");
+
+      const isFailed = page.status === "failed";
+      const pageBadge = renderSiteBadge(
+        isFailed ? "status-badge status-missing" : "status-badge status-pass",
+        isFailed ? "FAILED" : "AUDITED"
+      );
+
+      head.append(urlText, pageBadge);
+      item.append(head);
+
+      if (isFailed) {
+        const errText = document.createElement("p");
+        errText.className = "check-fix";
+        errText.textContent = `Error: ${stripControlChars(page.error || "Request failed.")}`;
+        item.append(errText);
+      } else if (Array.isArray(page.checks)) {
+        const checksRow = document.createElement("div");
+        checksRow.className = "site-page-checks";
+        const fixes = [];
+        for (const check of page.checks) {
+          const isPass = check.status === "PASS";
+          checksRow.append(
+            renderSiteBadge(
+              isPass ? "status-badge status-pass" : "status-badge status-missing",
+              `${stripControlChars(check.label)}: ${stripControlChars(check.status)}`
+            )
+          );
+          if (!isPass && check.fix) {
+            fixes.push(`${stripControlChars(check.label)}: ${stripControlChars(check.fix)}`);
+          }
+        }
+        item.append(checksRow);
+
+        if (fixes.length > 0) {
+          const fixList = document.createElement("ul");
+          fixList.className = "site-page-fixes";
+          for (const fixText of fixes) {
+            const fixItem = document.createElement("li");
+            fixItem.textContent = fixText;
+            fixList.append(fixItem);
+          }
+          item.append(fixList);
+        }
+      }
+
+      siteResultPages.append(item);
+    }
+
+    // Keep single-page results, fix preview, download, and PDF controls hidden in crawl mode.
+    resultsSection.hidden = true;
+    previewSection.hidden = true;
+    clearReportState();
+    siteResultsSection.hidden = false;
+  }
+
+  async function runSiteAudit() {
+    const rawUrl = siteUrlInput.value.trim();
+    if (!rawUrl) {
+      showError(errorBanner, "Please enter a public HTTP(S) starting URL.");
+      return;
+    }
+
+    const rawLimit = siteMaxPagesInput.value.trim();
+    const maxPages = rawLimit === "" ? 10 : Number(rawLimit);
+    if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 10) {
+      showError(errorBanner, "Page limit must be a whole number between 1 and 10.");
+      return;
+    }
+
+    const requestId = ++auditRequestId;
+    const controller = new AbortController();
+    auditAbortController = controller;
+    isAuditLoading = true;
+    runAuditBtn.disabled = true;
+    runAuditBtn.textContent = "Crawling…";
+    crawlStatusBanner.textContent =
+      `Crawling up to ${maxPages} linked same-origin page${maxPages === 1 ? "" : "s"}… ` +
+      "Leaving this tab may not stop a crawl already running on the server.";
+    crawlStatusBanner.hidden = false;
+    updatePreviewButtonState();
+
+    let response;
+    try {
+      response = await fetch("/api/audit-site", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: rawUrl, max_pages: maxPages }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (requestId !== auditRequestId || (err && err.name === "AbortError")) {
+        return;
+      }
+      clearAuditState();
+      showError(errorBanner, NETWORK_ERROR_MESSAGE);
+      return;
+    }
+
+    const payload = await response.json().catch(() => ({}));
+    if (requestId !== auditRequestId) {
+      return;
+    }
+
+    if (!response.ok) {
+      clearAuditState();
+      showError(
+        errorBanner,
+        payload.error || "Website crawl failed. Please check the URL and try again."
+      );
+      return;
+    }
+
+    if (!payload || !Array.isArray(payload.pages)) {
+      clearAuditState();
+      showError(errorBanner, "Received an invalid response from the local ClickSEO server.");
+      return;
+    }
+
+    clearCrawlStatus();
+    renderSiteAuditSuccess(payload);
+
+    if (requestId === auditRequestId) {
+      isAuditLoading = false;
+      auditAbortController = null;
+      runAuditBtn.disabled = false;
+      runAuditBtn.textContent = "Run audit";
+      updatePreviewButtonState();
+    }
+  }
+
   modeFileBtn.addEventListener("click", () => setMode("file"));
   modeUrlBtn.addEventListener("click", () => setMode("url"));
+  modeSiteBtn.addEventListener("click", () => setMode("site"));
   modeFileBtn.addEventListener("keydown", handleTabKeydown);
   modeUrlBtn.addEventListener("keydown", handleTabKeydown);
+  modeSiteBtn.addEventListener("keydown", handleTabKeydown);
 
   fileInput.addEventListener("change", () => {
     clearError(errorBanner);
@@ -684,6 +921,16 @@
     clearAuditState();
   });
 
+  siteUrlInput.addEventListener("input", () => {
+    clearError(errorBanner);
+    clearAuditState();
+  });
+
+  siteMaxPagesInput.addEventListener("input", () => {
+    clearError(errorBanner);
+    clearAuditState();
+  });
+
   descriptionInput.addEventListener("input", () => {
     clearPreviewOutput();
     updateCharCount();
@@ -694,7 +941,9 @@
     clearError(errorBanner);
     clearAuditState();
 
-    if (activeMode === "url") {
+    if (activeMode === "site") {
+      await runSiteAudit();
+    } else if (activeMode === "url") {
       await runUrlAudit();
     } else {
       await runFileAudit();
