@@ -102,10 +102,27 @@ function createHarness(fetchImpl) {
     "download-remaining-issues",
     "approval-checkbox",
     "download-fixed-btn",
+    "print-report-btn",
+    "print-report",
+    "report-date",
+    "report-source",
+    "report-target-label",
+    "report-target",
+    "report-redirect-row",
+    "report-redirects",
+    "report-summary",
+    "report-checks",
+    "report-preview-section",
+    "report-proposed-description",
+    "report-before-summary",
+    "report-before-checks",
+    "report-after-summary",
+    "report-after-checks",
   ];
   const createdLinks = [];
   const createdBlobs = [];
   const revokedUrls = [];
+  let printCalls = 0;
   const elements = Object.fromEntries(ids.map((id) => [id, makeElement(id)]));
   elements["file-panel"].hidden = false;
   elements["url-panel"].hidden = true;
@@ -120,6 +137,11 @@ function createHarness(fetchImpl) {
   elements["download-controls"].hidden = true;
   elements["download-remaining-issues"].hidden = true;
   elements["download-fixed-btn"].disabled = true;
+  elements["print-report-btn"].hidden = true;
+  elements["print-report-btn"].disabled = true;
+  elements["print-report"].hidden = true;
+  elements["report-redirect-row"].hidden = true;
+  elements["report-preview-section"].hidden = true;
   elements["error-banner"].hidden = true;
   elements["preview-error-banner"].hidden = true;
 
@@ -137,6 +159,12 @@ function createHarness(fetchImpl) {
         return el;
       },
     },
+    window: {
+      print() {
+        printCalls += 1;
+      },
+      addEventListener() {},
+    },
     fetch: fetchImpl,
     AbortController,
     TextDecoder,
@@ -148,14 +176,14 @@ function createHarness(fetchImpl) {
         createdBlobs.push(this);
       }
     },
-    URL: {
+    URL: Object.assign(URL, {
       createObjectURL() {
         return "blob:clickseo-test";
       },
       revokeObjectURL(url) {
         revokedUrls.push(url);
       },
-    },
+    }),
     encodeURIComponent,
     DOMException,
     Uint8Array,
@@ -165,7 +193,7 @@ function createHarness(fetchImpl) {
   };
   vm.createContext(context);
   vm.runInContext(appCode, context);
-  return { elements, createdLinks, createdBlobs, revokedUrls };
+  return { elements, createdLinks, createdBlobs, revokedUrls, getPrintCalls: () => printCalls };
 }
 
 function makeFile(name, text, arrayBufferImpl) {
@@ -725,6 +753,123 @@ async function run() {
     return;
   }
 
+  if (scenario === "print_report_url_sanitizes_and_clears_stale_state") {
+    let fetchCalls = 0;
+    const { elements, getPrintCalls } = createHarness(async (url) => {
+      fetchCalls += 1;
+      if (url === "/api/audit-url") {
+        return {
+          ok: true,
+          async json() {
+            return {
+              source: "url",
+              filename: "https://user:pass@example.com/landing?token=secret&utm=1#section",
+              final_url: "https://user:pass@example.com/landing?token=secret&utm=1#section",
+              redirects: 1,
+              passed: 2,
+              missing: 1,
+              total: 3,
+              checks: TWO_PASSED,
+              html: "<html><head><title>URL</title></head><body><h1>H</h1></body></html>",
+            };
+          },
+        };
+      }
+      if (url === "/api/preview-fix") {
+        return {
+          ok: true,
+          async json() {
+            return {
+              meta_tag: '<meta name="description" content="Client &lt;b&gt;summary&lt;/b&gt;">',
+              report: { filename: "landing", passed: 3, missing: 0, total: 3, checks: THREE_PASSED },
+              downloadable: false,
+              download_reason: "Website URL mode is preview-only.",
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    // Initially hidden and disabled.
+    assert.equal(elements["print-report-btn"].hidden, true);
+    assert.equal(elements["print-report-btn"].disabled, true);
+    assert.equal(elements["print-report"].hidden, true);
+
+    await elements["mode-url-btn"].dispatch("click");
+    elements["url-input"].value = "https://example.com/start?ref=123";
+    await elements["audit-form"].dispatch("submit");
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(elements["print-report-btn"].hidden, false);
+    assert.equal(elements["print-report-btn"].disabled, false);
+    assert.equal(elements["print-report"].hidden, false);
+    assert.match(elements["report-date"].textContent, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(elements["report-source"].textContent, "Website URL");
+    assert.equal(elements["report-target-label"].textContent, "Final URL");
+    assert.equal(elements["report-target"].textContent, "https://example.com/landing");
+    assert.equal(elements["report-redirect-row"].hidden, false);
+    assert.match(elements["report-redirects"].textContent, /1 redirect/);
+    assert.equal(elements["report-summary"].textContent, "2 passed, 1 missing");
+    assert.equal(elements["report-preview-section"].hidden, true);
+
+    // Preview adds proposed description + before/after section (plain text, not raw HTML).
+    elements["description-input"].value = "Client <b>summary</b>";
+    await elements["description-input"].dispatch("input");
+    await elements["preview-form"].dispatch("submit");
+    assert.equal(fetchCalls, 2);
+    assert.equal(elements["report-preview-section"].hidden, false);
+    assert.equal(elements["report-proposed-description"].textContent, "Client <b>summary</b>");
+    assert.equal(elements["report-before-summary"].textContent, "2 passed, 1 missing");
+    assert.equal(elements["report-after-summary"].textContent, "3 passed, 0 missing");
+
+    // Clicking Print / Save as PDF triggers window.print() WITHOUT fetching again.
+    await elements["print-report-btn"].dispatch("click");
+    assert.equal(getPrintCalls(), 1);
+    assert.equal(fetchCalls, 2, "printing must not re-fetch");
+
+    // Editing description removes stale preview from report immediately while keeping original report.
+    elements["description-input"].value = "Updated";
+    await elements["description-input"].dispatch("input");
+    assert.equal(elements["print-report"].hidden, false);
+    assert.equal(elements["report-preview-section"].hidden, true);
+    assert.equal(elements["report-proposed-description"].textContent, "");
+
+    // Switching modes hides report and disables Print / Save as PDF.
+    await elements["mode-file-btn"].dispatch("click");
+    assert.equal(elements["print-report"].hidden, true);
+    assert.equal(elements["print-report-btn"].hidden, true);
+    assert.equal(elements["print-report-btn"].disabled, true);
+    return;
+  }
+
+  if (scenario === "print_report_file_strips_local_path_and_hides_on_failure") {
+    let calls = 0;
+    const { elements } = createHarness(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return reportResponse("/Users/alice/private/demo.html", 2, 1, TWO_PASSED);
+      }
+      return errorResponse(400, "File is not valid UTF-8.");
+    });
+
+    elements["html-file"].value = "demo.html";
+    elements["html-file"].files = [makeFile("demo.html", "<html><head><title>T</title></head><body><h1>H</h1></body></html>")];
+    await elements["audit-form"].dispatch("submit");
+
+    assert.equal(elements["print-report"].hidden, false);
+    assert.equal(elements["report-source"].textContent, "Local HTML file");
+    assert.equal(elements["report-target-label"].textContent, "File");
+    assert.equal(elements["report-target"].textContent, "demo.html");
+    assert.equal(elements["report-redirect-row"].hidden, true);
+
+    // Failed audit hides stale report immediately.
+    await elements["audit-form"].dispatch("submit");
+    assert.equal(elements["print-report"].hidden, true);
+    assert.equal(elements["print-report-btn"].hidden, true);
+    return;
+  }
+
   throw new Error(`Unknown scenario: ${scenario}`);
 }
 
@@ -781,6 +926,12 @@ class TestFrontendAuditFlow(unittest.TestCase):
 
     def test_stale_preview_cannot_restore_approved_download(self) -> None:
         self._run_scenario("stale_preview_cannot_restore_approved_download")
+
+    def test_print_report_url_sanitizes_and_clears_stale_state(self) -> None:
+        self._run_scenario("print_report_url_sanitizes_and_clears_stale_state")
+
+    def test_print_report_file_strips_local_path_and_hides_on_failure(self) -> None:
+        self._run_scenario("print_report_file_strips_local_path_and_hides_on_failure")
 
 
 if __name__ == "__main__":

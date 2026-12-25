@@ -19,6 +19,23 @@
   const resultMeta = document.getElementById("result-meta");
   const resultCounts = document.getElementById("result-counts");
   const resultChecks = document.getElementById("result-checks");
+  const printReportBtn = document.getElementById("print-report-btn");
+
+  const printReport = document.getElementById("print-report");
+  const reportDate = document.getElementById("report-date");
+  const reportSource = document.getElementById("report-source");
+  const reportTargetLabel = document.getElementById("report-target-label");
+  const reportTarget = document.getElementById("report-target");
+  const reportRedirectRow = document.getElementById("report-redirect-row");
+  const reportRedirects = document.getElementById("report-redirects");
+  const reportSummary = document.getElementById("report-summary");
+  const reportChecks = document.getElementById("report-checks");
+  const reportPreviewSection = document.getElementById("report-preview-section");
+  const reportProposedDescription = document.getElementById("report-proposed-description");
+  const reportBeforeSummary = document.getElementById("report-before-summary");
+  const reportBeforeChecks = document.getElementById("report-before-checks");
+  const reportAfterSummary = document.getElementById("report-after-summary");
+  const reportAfterChecks = document.getElementById("report-after-checks");
 
   const previewSection = document.getElementById("preview-section");
   const previewUnavailableNote = document.getElementById("preview-unavailable-note");
@@ -64,6 +81,150 @@
   let isPreviewLoading = false;
   let approvedDownloadHtml = null;
   let approvedDownloadFilename = null;
+  let currentReportData = null;
+  let currentPreviewReportData = null;
+
+  function stripControlChars(value) {
+    return String(value || "").replace(/[\x00-\x1f\x7f]/g, "");
+  }
+
+  function sanitizeReportFilename(rawName) {
+    const cleaned = stripControlChars(rawName).replace(/\\/g, "/");
+    const base = cleaned.split("/").pop().trim();
+    return base || "uploaded.html";
+  }
+
+  function sanitizeReportUrl(rawUrl) {
+    const cleaned = stripControlChars(rawUrl).trim();
+    try {
+      const parsed = new URL(cleaned);
+      parsed.search = "";
+      parsed.hash = "";
+      parsed.username = "";
+      parsed.password = "";
+      return parsed.toString();
+    } catch (_err) {
+      return cleaned.split(/[?#]/, 1)[0];
+    }
+  }
+
+  function formatAuditDate(date = new Date()) {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }
+
+  function renderCompactReportChecks(container, checks) {
+    container.textContent = "";
+    for (const check of checks) {
+      const item = document.createElement("li");
+      item.className = "print-compact-item";
+
+      const label = document.createElement("span");
+      label.textContent = stripControlChars(check.label);
+
+      const status = document.createElement("span");
+      const isPass = check.status === "PASS";
+      status.className = isPass ? "print-status print-status-pass" : "print-status print-status-missing";
+      status.textContent = check.status;
+
+      item.append(label, status);
+      container.append(item);
+    }
+  }
+
+  function renderPrintReport() {
+    if (!currentReportData) {
+      printReport.hidden = true;
+      reportChecks.textContent = "";
+      reportBeforeChecks.textContent = "";
+      reportAfterChecks.textContent = "";
+      reportPreviewSection.hidden = true;
+      printReportBtn.hidden = true;
+      printReportBtn.disabled = true;
+      return;
+    }
+
+    reportDate.textContent = currentReportData.date;
+    const isUrl = currentReportData.source === "url";
+    reportSource.textContent = isUrl ? "Website URL" : "Local HTML file";
+    reportTargetLabel.textContent = isUrl ? "Final URL" : "File";
+    reportTarget.textContent = isUrl
+      ? sanitizeReportUrl(currentReportData.target)
+      : sanitizeReportFilename(currentReportData.target);
+
+    if (isUrl && currentReportData.redirects > 0) {
+      reportRedirects.textContent =
+        `${currentReportData.redirects} redirect${currentReportData.redirects === 1 ? "" : "s"} followed`;
+      reportRedirectRow.hidden = false;
+    } else {
+      reportRedirects.textContent = "";
+      reportRedirectRow.hidden = true;
+    }
+
+    const originalSummary = `${currentReportData.passed} passed, ${currentReportData.missing} missing`;
+    reportSummary.textContent = originalSummary;
+
+    reportChecks.textContent = "";
+    for (const check of currentReportData.checks) {
+      const item = document.createElement("li");
+      item.className = "print-check-item";
+
+      const head = document.createElement("div");
+      head.className = "print-check-head";
+
+      const label = document.createElement("span");
+      label.className = "print-check-label";
+      label.textContent = stripControlChars(check.label);
+
+      const status = document.createElement("span");
+      const isPass = check.status === "PASS";
+      status.className = isPass ? "print-status print-status-pass" : "print-status print-status-missing";
+      status.textContent = check.status;
+
+      head.append(label, status);
+      item.append(head);
+
+      if (check.fix) {
+        const fix = document.createElement("p");
+        fix.className = "print-check-fix";
+        fix.textContent = `Suggested fix: ${stripControlChars(check.fix)}`;
+        item.append(fix);
+      }
+
+      reportChecks.append(item);
+    }
+
+    if (currentPreviewReportData) {
+      reportProposedDescription.textContent = stripControlChars(
+        currentPreviewReportData.description
+      ).trim();
+      reportBeforeSummary.textContent = originalSummary;
+      renderCompactReportChecks(reportBeforeChecks, currentReportData.checks);
+      reportAfterSummary.textContent =
+        `${currentPreviewReportData.passed} passed, ${currentPreviewReportData.missing} missing`;
+      renderCompactReportChecks(reportAfterChecks, currentPreviewReportData.checks);
+      reportPreviewSection.hidden = false;
+    } else {
+      reportProposedDescription.textContent = "";
+      reportBeforeSummary.textContent = "";
+      reportBeforeChecks.textContent = "";
+      reportAfterSummary.textContent = "";
+      reportAfterChecks.textContent = "";
+      reportPreviewSection.hidden = true;
+    }
+
+    printReport.hidden = false;
+    printReportBtn.hidden = false;
+    printReportBtn.disabled = false;
+  }
+
+  function clearReportState() {
+    currentReportData = null;
+    currentPreviewReportData = null;
+    renderPrintReport();
+  }
 
   function showError(target, message) {
     target.textContent = message;
@@ -121,6 +282,7 @@
       previewAbortController = null;
     }
     isPreviewLoading = false;
+    currentPreviewReportData = null;
     previewOutput.hidden = true;
     previewMetaTag.textContent = "";
     previewCounts.textContent = "";
@@ -129,6 +291,7 @@
     clearError(previewErrorBanner);
     previewFixBtn.textContent = "Preview fix";
     updatePreviewButtonState();
+    renderPrintReport();
   }
 
   function cancelPendingAudit() {
@@ -146,6 +309,7 @@
     cancelPendingAudit();
     lastAuditedHtml = null;
     lastAuditedFilename = null;
+    clearReportState();
 
     resultsSection.hidden = true;
     resultFilename.textContent = "";
@@ -260,7 +424,7 @@
     }
   }
 
-  function renderAuditSuccess(displayTarget, payload, cachedHtml, metaText) {
+  function renderAuditSuccess(displayTarget, payload, cachedHtml, metaText, source, redirects = 0) {
     resultFilename.textContent = displayTarget;
     if (metaText) {
       resultMeta.textContent = metaText;
@@ -272,6 +436,22 @@
     renderCounts(resultCounts, payload);
     renderChecks(resultChecks, payload.checks);
     resultsSection.hidden = false;
+
+    currentReportData = {
+      date: formatAuditDate(),
+      source,
+      target: displayTarget,
+      redirects,
+      passed: payload.passed,
+      missing: payload.missing,
+      checks: payload.checks.map((check) => ({
+        code: check.code,
+        label: check.label,
+        status: check.status,
+        fix: check.fix || null,
+      })),
+    };
+    currentPreviewReportData = null;
 
     const missingDescription = payload.checks.some(
       (check) => check.code === "missing_description" && check.status === "MISSING"
@@ -401,7 +581,7 @@
       return;
     }
 
-    renderAuditSuccess(payload.filename, payload, decodedHtml, "");
+    renderAuditSuccess(payload.filename, payload, decodedHtml, "", "file", 0);
 
     if (requestId === auditRequestId) {
       isAuditLoading = false;
@@ -472,7 +652,7 @@
         : "Final audited URL";
     const cachedHtml = typeof payload.html === "string" ? payload.html : null;
 
-    renderAuditSuccess(finalUrl, payload, cachedHtml, metaText);
+    renderAuditSuccess(finalUrl, payload, cachedHtml, metaText, "url", redirects);
 
     if (requestId === auditRequestId) {
       isAuditLoading = false;
@@ -574,6 +754,18 @@
       renderChecks(previewChecks, payload.report.checks);
       previewOutput.hidden = false;
 
+      currentPreviewReportData = {
+        description: descriptionInput.value,
+        passed: payload.report.passed,
+        missing: payload.report.missing,
+        checks: payload.report.checks.map((check) => ({
+          code: check.code,
+          label: check.label,
+          status: check.status,
+        })),
+      };
+      renderPrintReport();
+
       clearDownloadState();
       downloadSection.hidden = false;
 
@@ -648,7 +840,24 @@
     setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
   });
 
+  printReportBtn.addEventListener("click", () => {
+    if (!currentReportData) {
+      return;
+    }
+    renderPrintReport();
+    if (typeof window !== "undefined" && typeof window.print === "function") {
+      window.print();
+    }
+  });
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("beforeprint", () => {
+      renderPrintReport();
+    });
+  }
+
   updateCharCount();
   updatePreviewButtonState();
   updateDownloadButtonState();
+  renderPrintReport();
 })();
