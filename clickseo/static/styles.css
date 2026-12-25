@@ -15,6 +15,9 @@
   --miss-text: #ff6b6e;
   --miss-bg: rgba(255, 69, 73, 0.12);
   --miss-border: rgba(255, 69, 73, 0.32);
+  --review-text: #fbbf24;
+  --review-bg: rgba(245, 158, 11, 0.12);
+  --review-border: rgba(245, 158, 11, 0.34);
   --radius: 12px;
   --radius-sm: 8px;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -516,6 +519,12 @@ body {
   border-color: var(--miss-border);
 }
 
+.count-review {
+  color: var(--review-text);
+  background-color: var(--review-bg);
+  border-color: var(--review-border);
+}
+
 .check-list {
   list-style: none;
   margin: 1.1rem 0 0;
@@ -564,6 +573,33 @@ body {
   color: var(--miss-text);
   background-color: var(--miss-bg);
   border-color: var(--miss-border);
+}
+
+.status-review {
+  color: var(--review-text);
+  background-color: var(--review-bg);
+  border-color: var(--review-border);
+}
+
+.check-detail {
+  margin: 0.45rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.86rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.site-page-details {
+  margin: 0.45rem 0 0;
+  padding-left: 1.1rem;
+  color: var(--text-muted);
+  font-size: 0.83rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.site-page-details li + li {
+  margin-top: 0.2rem;
 }
 
 .check-fix {
@@ -957,6 +993,33 @@ body {
     color: #991b1b;
     background: #fef2f2;
     border-color: #fecaca;
+  }
+
+  .print-status-review {
+    color: #92400e;
+    background: #fffbeb;
+    border-color: #fcd34d;
+  }
+
+  .print-check-detail {
+    margin: 4pt 0 0;
+    font-size: 9pt;
+    color: #374151;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .print-site-details {
+    margin: 5pt 0 0;
+    padding-left: 14pt;
+    font-size: 8.4pt;
+    color: #374151;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .print-site-details li + li {
+    margin-top: 2pt;
   }
 
   .print-check-fix {

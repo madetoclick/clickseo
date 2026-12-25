@@ -2,27 +2,11 @@ import argparse
 import sys
 from pathlib import Path
 
-from clickseo.audit import audit_html
+from clickseo.audit import CORE_CHECKS, CheckResult, audit_page
 from clickseo.crawl import DEFAULT_MAX_PAGES, MAX_PAGES_LIMIT, MIN_PAGES, SiteAuditResult, crawl_site
 from clickseo.fetch import FetchError, fetch_html
 
-CHECKS = (
-    (
-        "missing_title",
-        "Title",
-        "Add a non-empty <title>...</title> inside <head>.",
-    ),
-    (
-        "missing_description",
-        "Meta description",
-        'Add a non-empty <meta name="description" content="..."> inside <head>.',
-    ),
-    (
-        "missing_h1",
-        "H1",
-        "Add a non-empty <h1>...</h1> inside <body>.",
-    ),
-)
+CHECKS = CORE_CHECKS
 
 SKIP_REASON_LABELS = {
     "external_origin": "external origin",
@@ -39,20 +23,48 @@ def _read_html(path_arg: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _print_report(target: str, html: str) -> None:
-    issues = set(audit_html(html))
+def _print_report(
+    target: str,
+    html: str,
+    *,
+    page_url: str | None = None,
+    x_robots_tags: tuple[str, ...] | None = None,
+) -> None:
+    checks = audit_page(html, page_url=page_url, x_robots_tags=x_robots_tags)
     print(f"ClickSEO Audit: {target}")
     passed = 0
     missing = 0
-    for code, label, fix in CHECKS:
-        if code in issues:
-            print(f"[MISSING] {label}")
-            print(f"  Fix: {fix}")
+    review = 0
+    for check in checks:
+        print(f"[{check.status}] {check.label}")
+        if check.status == "MISSING":
+            if check.fix:
+                print(f"  Fix: {check.fix}")
             missing += 1
+        elif check.status == "REVIEW":
+            if check.detail:
+                print(f"  Detail: {check.detail}")
+            review += 1
         else:
-            print(f"[PASS] {label}")
+            if check.detail:
+                print(f"  Detail: {check.detail}")
             passed += 1
-    print(f"Summary: {passed} passed, {missing} missing")
+    print(f"Summary: {passed} passed, {missing} missing, {review} to review")
+
+
+def _fallback_page_checks(issues: tuple[str, ...]) -> tuple[CheckResult, ...]:
+    issue_set = set(issues)
+    return tuple(
+        CheckResult(
+            code=code,
+            label=label,
+            status="MISSING" if code in issue_set else "PASS",
+            detail=None,
+            fix=fix if code in issue_set else None,
+            category="core",
+        )
+        for code, label, fix in CHECKS
+    )
 
 
 def _print_site_report(result: SiteAuditResult) -> None:
@@ -62,7 +74,11 @@ def _print_site_report(result: SiteAuditResult) -> None:
     )
     if result.crawl_delay > 0:
         print(f"Crawl delay respected: {result.crawl_delay:g}s")
-    print("Note: Checks server-returned HTML only; JavaScript is not executed.")
+    print(
+        "Note: Checks server-returned HTML and X-Robots-Tag headers only; "
+        "JavaScript is not executed. Canonical targets are not fetched and "
+        "indexing is not inferred from robots.txt."
+    )
     print()
 
     for page in result.pages:
@@ -70,13 +86,13 @@ def _print_site_report(result: SiteAuditResult) -> None:
             print(f"[FAILED] {page.url}")
             print(f"  Error: {page.error}")
             continue
-        issues = set(page.issues)
-        statuses = " | ".join(
-            f"{label}: {'MISSING' if code in issues else 'PASS'}"
-            for code, label, _fix in CHECKS
-        )
+        checks = page.checks if page.checks else _fallback_page_checks(page.issues)
+        statuses = " | ".join(f"{check.label}: {check.status}" for check in checks)
         print(f"[AUDITED] {page.url}")
         print(f"  {statuses}")
+        for check in checks:
+            if check.status == "REVIEW" and check.detail:
+                print(f"  {check.label}: {check.detail}")
 
     print()
     print(
@@ -166,7 +182,12 @@ def main(argv: list[str] | None = None) -> int:
         except FetchError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
-        _print_report(result.final_url, result.html)
+        _print_report(
+            result.final_url,
+            result.html,
+            page_url=result.final_url,
+            x_robots_tags=result.x_robots_tags,
+        )
         return 0
 
     try:

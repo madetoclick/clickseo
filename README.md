@@ -4,7 +4,7 @@
 
 ClickSEO is a local-first toolkit for auditing local HTML files or a single public HTTP(S) page for basic technical SEO elements. It provides a command-line tool and a local web dashboard sharing `clickseo.audit.audit_html` and `clickseo.fetch.fetch_html`.
 
-> **Project status:** Early development. Local UTF-8 HTML auditing, single-page public HTTP(S) URL auditing, and limited multi-page same-origin site audits (`1–10` pages) are implemented in both the CLI and the local dashboard for title, meta description, and H1. Production releases and automatic fixes are not yet available.
+> **Project status:** Early development. Local UTF-8 HTML auditing, single-page public HTTP(S) URL auditing, and limited multi-page same-origin site audits (`1–10` pages) are implemented in both the CLI and the local dashboard for title, meta description, H1, canonical URL, and indexability signals. Production releases and automatic fixes are not yet available.
 
 ## Requirements
 
@@ -25,11 +25,15 @@ No package installs are needed for runtime.
 
 ## What it checks
 
-Both the CLI and the local dashboard accept either a **local UTF-8 HTML file** or a **single public HTTP(S) URL**. Both run three read-only checks on file-provided or server-returned HTML **without executing JavaScript**:
+Both the CLI and the local dashboard accept a **local UTF-8 HTML file**, a **single public HTTP(S) URL**, or a **limited same-origin website crawl**. All three run five read-only checks on file-provided or server-returned HTML (and `X-Robots-Tag` headers for fetched pages) **without executing JavaScript**:
 
-1. **Title** (`missing_title`): non-empty `<title>` inside `<head>`.
-2. **Meta description** (`missing_description`): `<meta>` inside `<head>` with `name="description"` (case-insensitive) and non-empty `content`.
-3. **H1** (`missing_h1`): non-empty `<h1>` inside `<body>`.
+1. **Title** (`missing_title`, core): non-empty `<title>` inside `<head>`.
+2. **Meta description** (`missing_description`, core): `<meta>` inside `<head>` with `name="description"` (case-insensitive) and non-empty `content`.
+3. **H1** (`missing_h1`, core): non-empty `<h1>` inside `<body>`.
+4. **Canonical URL** (`canonical_url`, review): inspects `<link rel="canonical">` inside `<head>` (case-insensitive `rel` tokens), flagging missing, empty, malformed, credential-bearing, or duplicate tags as `REVIEW` items. For URL audits and crawls, relative canonicals resolve against the final page URL while respecting a valid HTML `<base href>`; matching self-canonicals pass, while different targets are marked `REVIEW` (not proof of an SEO error). For local files, ClickSEO never invents a website origin and notes when relative canonicals cannot be resolved. **Canonical targets are never fetched.**
+5. **Indexability signals** (`indexability`, review): checks HTML `robots` and `googlebot` `<meta>` tags (mixed case, multiple tags, `noindex`, `none`, and conflicting directives) and, for fetched pages, repeated and crawler-specific `X-Robots-Tag` response headers (keeping Googlebot-only and other crawler-specific restrictions distinct from general rules). Explicit `noindex`/`none` signals are reported with their source as `REVIEW`; otherwise ClickSEO reports **"No noindex detected"** (never "Indexed"). For local files, ClickSEO notes that HTTP headers were not checked. **Indexing is never inferred from `robots.txt`.**
+
+Statuses stay strictly distinct across CLI, dashboard, crawl cards, and printable A4 reports: **`PASS`**, **`MISSING`** (core fields), **`REVIEW`** (canonical/indexability review items), and **`FAILED`** (HTTP/network fetch failures in crawl mode).
 
 ## CLI usage
 
@@ -47,7 +51,11 @@ ClickSEO Audit: examples/demo.html
 [MISSING] Meta description
   Fix: Add a non-empty <meta name="description" content="..."> inside <head>.
 [PASS] H1
-Summary: 2 passed, 1 missing
+[REVIEW] Canonical URL
+  Detail: No canonical link found in <head>. Consider adding one if duplicate URLs are possible; this is a review item, not proof of an SEO error.
+[PASS] Indexability signals
+  Detail: No noindex detected in HTML meta robots/googlebot tags (HTTP headers were not checked for local files).
+Summary: 3 passed, 1 missing, 1 to review
 ```
 
 Missing files, directories, permission errors, and invalid UTF-8 files print an error to `stderr` and exit with code `1`.
@@ -101,7 +109,7 @@ Open `http://127.0.0.1:8765` in your browser. The server binds only to `127.0.0.
 - **Website URL mode:** Sends a bounded JSON body (`{"url": "..."}`, up to 8 KiB) to `POST /api/audit-url`, reusing `clickseo.fetch.fetch_html()` and `audit_html()` with the same URL, public-destination, redirect (including blocking HTTPS-to-HTTP downgrades), 2 MiB response, UTF-8, and best-effort 10-second timeout limits listed above. Browser cookies and credentials are not forwarded. The dashboard checks one page's server-returned HTML without executing JavaScript and displays the final URL after any allowed redirects.
 - **Website crawl mode:** Sends a bounded JSON body (`{"url": "...", "max_pages": 1..10}`, up to 8 KiB, default `10`) to `POST /api/audit-site`, reusing `clickseo.crawl.crawl_site()` with all existing `robots.txt`, pacing, redirect, and network protections. Only one active crawl is allowed per server (`409 Conflict` if another is running), raw HTML is never returned, and leaving the tab may not stop a crawl already running on the server. Shows audited/skipped/failed totals, attempts vs. limit, skipped reasons, explicit partial-coverage messaging, and per-page Title, Meta description, and H1 results (or failure reason). Fix preview and HTML download controls stay hidden in crawl mode.
 - **Read-only inspection:** HTML is inspected as text only—never executed, rendered, or saved to disk.
-- **Meta description preview:** When a meta description is missing, you can enter a proposed description and click **Preview fix**. The dashboard displays the escaped `<meta name="description" content="...">` tag and re-audits a temporary in-memory copy separately from the original audit. For URL audits, the preview reuses the exact HTML returned by the successful audit without fetching the URL again (if that HTML is unavailable, the dashboard explains why while keeping the audit results visible). Original files and websites are never modified or saved.
+- **Meta description preview:** When a meta description is missing, you can enter a proposed description and click **Preview fix**. The dashboard displays the escaped `<meta name="description" content="...">` tag and re-audits a temporary in-memory copy separately from the original audit. For URL audits, the preview reuses the exact HTML and `X-Robots-Tag` headers returned by the successful audit (along with the final page URL) without fetching the URL again, keeping canonical and indexability results consistent (if that HTML is unavailable, the dashboard explains why while keeping the audit results visible). Original files and websites are never modified or saved.
 - **Approval-gated HTML download (uploaded files only):** After a successful meta description preview where the description check passes and the fix can be applied safely without duplicating tags (a single `<head>` with zero or one empty/missing-content description tag), you can check **"I confirm the client approved this change."** to enable **Download fixed HTML**. This downloads a separate UTF-8 copy ending in `-fixed.html` using the exact HTML from the preview—never modifying the original file or writing to disk on the server. Remaining issues (such as a missing title or H1) are shown before download. This checkbox is **self-confirmation only**; ClickSEO does not verify client approval. Editing the description, switching modes, starting a new audit/preview, or encountering an error clears confirmation and invalidates the download. **Website URL mode stays preview-only.**
 - **Print / Save as PDF report:** After a successful file, URL, or crawl audit (including partial crawls with failed pages), click **Print / Save as PDF** to open the browser print dialog with an A4 client-facing report built only from the current in-memory results (no re-fetch, no extra dependencies). Single-page reports include ClickSEO by Made to Click branding, audit date, filename or final URL, the three check results, suggested fixes, and (when a current preview exists) the plain proposed meta description and before/after results labeled **"Proposed fix — not applied"** (never presented as verified client approval). Multi-page crawl reports include the sanitized starting URL, page limit, attempts, audited/skipped/failed totals, skip reasons, explicit limited-crawl coverage messaging, audited page cards with checks/fixes, and failed pages in a separate section with error reasons. Credentials, query strings, and fragments are stripped from displayed report URLs (including URLs inside error messages); raw HTML, local file paths, controls, and server details are excluded. Stale reports clear on edits, failed audits, retries, or mode changes. Before sharing an exported PDF from Chrome, turn off **Headers and footers** in the print dialog so Chrome does not print the local dashboard address (`http://127.0.0.1:8765`) or extra chrome on each page.
 - **Port 8765 already in use:** Check whether the dashboard is already running at `http://127.0.0.1:8765` (or another local process is using port `8765`) before starting another server.
@@ -125,14 +133,13 @@ Run the full test suite:
 
 ## Roadmap
 
-- [x] Title, meta description, and H1 checks for local UTF-8 HTML files
+- [x] Title, meta description, H1, canonical URL, and indexability signal checks
 - [x] Local web dashboard and command-line interface sharing one audit engine
 - [x] Single-page public URL audit in both the CLI (`--url`) and the dashboard
 - [x] Limited multi-page same-origin site audit in both the CLI (`--site`, 1–10 pages) and the dashboard (**Website crawl**)
 - [x] Printable A4 reports for single-page and multi-page crawl audits
 - [x] Automated tests and initial usage documentation
 - [ ] Broader site crawling (beyond the 10-page limit)
-- [ ] Canonical and indexability checks
 - [ ] Broken link detection
 - [ ] Sitemap and robots.txt generation
 - [ ] Open Graph metadata and structured data generation

@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from clickseo.__main__ import CHECKS, SKIP_REASON_LABELS
-from clickseo.audit import audit_html
+from clickseo.audit import CheckResult, audit_page
 from clickseo.crawl import (
     DEFAULT_MAX_PAGES,
     MAX_PAGES_LIMIT,
@@ -25,6 +25,9 @@ HOST = "127.0.0.1"
 PORT = 8765
 MAX_INPUT_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_URL_REQUEST_BYTES = 8 * 1024  # 8 KiB
+MAX_X_ROBOTS_TAGS = 50
+MAX_X_ROBOTS_TOTAL_BYTES = 8 * 1024
+MAX_PREVIEW_PAGE_URL_LENGTH = 4096
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 STATIC_ROUTES: dict[str, tuple[str, str]] = {
@@ -115,37 +118,43 @@ def build_fixed_filename(raw_name: str | None) -> str:
     return f"{safe_stem}-fixed.html"
 
 
-def build_report(filename: str, html: str) -> dict[str, object]:
-    issues = set(audit_html(html))
+def _serialize_check(check: CheckResult) -> dict[str, str | None]:
+    return {
+        "code": check.code,
+        "label": check.label,
+        "status": check.status,
+        "category": check.category,
+        "detail": check.detail,
+        "fix": check.fix,
+    }
+
+
+def build_report(
+    filename: str,
+    html: str,
+    *,
+    page_url: str | None = None,
+    x_robots_tags: tuple[str, ...] | None = None,
+) -> dict[str, object]:
+    check_results = audit_page(html, page_url=page_url, x_robots_tags=x_robots_tags)
     checks: list[dict[str, str | None]] = []
     passed = 0
     missing = 0
-    for code, label, fix in CHECKS:
-        if code in issues:
-            checks.append(
-                {
-                    "code": code,
-                    "label": label,
-                    "status": "MISSING",
-                    "fix": fix,
-                }
-            )
+    review = 0
+    for check in check_results:
+        checks.append(_serialize_check(check))
+        if check.status == "MISSING":
             missing += 1
+        elif check.status == "REVIEW":
+            review += 1
         else:
-            checks.append(
-                {
-                    "code": code,
-                    "label": label,
-                    "status": "PASS",
-                    "fix": None,
-                }
-            )
             passed += 1
     return {
         "filename": filename,
         "passed": passed,
         "missing": missing,
-        "total": len(CHECKS),
+        "review": review,
+        "total": len(checks),
         "checks": checks,
     }
 
@@ -177,16 +186,21 @@ def serialize_site_audit(result: SiteAuditResult) -> dict[str, object]:
             )
             continue
 
-        issues = set(page.issues)
-        checks = [
-            {
-                "code": code,
-                "label": label,
-                "status": "MISSING" if code in issues else "PASS",
-                "fix": fix if code in issues else None,
-            }
-            for code, label, fix in CHECKS
-        ]
+        if page.checks:
+            checks = [_serialize_check(item) for item in page.checks]
+        else:
+            issues = set(page.issues)
+            checks = [
+                {
+                    "code": code,
+                    "label": label,
+                    "status": "MISSING" if code in issues else "PASS",
+                    "category": "core",
+                    "detail": None,
+                    "fix": fix if code in issues else None,
+                }
+                for code, label, fix in CHECKS
+            ]
         pages_data.append(
             {
                 "url": page.url,
@@ -540,7 +554,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except FetchError as exc:
             raise _PayloadError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
 
-        report = build_report(result.final_url, result.html)
+        report = build_report(
+            result.final_url,
+            result.html,
+            page_url=result.final_url,
+            x_robots_tags=result.x_robots_tags,
+        )
         checks = report["checks"]
         missing_description = isinstance(checks, list) and any(
             isinstance(item, dict)
@@ -551,9 +570,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         report["source"] = "url"
         report["final_url"] = result.final_url
         report["redirects"] = result.redirects
-        # Return fetched HTML only in memory when needed for meta description fix preview.
+        # Return fetched HTML and X-Robots-Tag headers only in memory when needed
+        # for consistent meta description fix preview without re-fetching.
         if missing_description:
             report["html"] = result.html
+            report["x_robots_tags"] = list(result.x_robots_tags)
         self._send_json(HTTPStatus.OK, report)
 
     def _handle_audit_site(self) -> None:
@@ -666,12 +687,59 @@ class DashboardHandler(BaseHTTPRequestHandler):
         else:
             raise _PayloadError(HTTPStatus.BAD_REQUEST, "Invalid preview source.")
 
+        raw_page_url = data.get("page_url")
+        raw_x_robots = data.get("x_robots_tags")
+        preview_page_url: str | None = None
+        preview_x_robots: tuple[str, ...] | None = None
+
+        if source == "file":
+            if raw_page_url is not None or raw_x_robots is not None:
+                raise _PayloadError(
+                    HTTPStatus.BAD_REQUEST,
+                    "page_url and x_robots_tags are not accepted for local file previews.",
+                )
+        else:
+            if raw_page_url is not None:
+                if (
+                    not isinstance(raw_page_url, str)
+                    or len(raw_page_url) > MAX_PREVIEW_PAGE_URL_LENGTH
+                    or _CONTROL_CHARS_RE.search(raw_page_url)
+                ):
+                    raise _PayloadError(HTTPStatus.BAD_REQUEST, "Invalid page_url.")
+                preview_page_url = raw_page_url.strip() or None
+
+            if raw_x_robots is not None:
+                if not isinstance(raw_x_robots, list) or len(raw_x_robots) > MAX_X_ROBOTS_TAGS:
+                    raise _PayloadError(HTTPStatus.BAD_REQUEST, "Invalid x_robots_tags.")
+                total_header_bytes = 0
+                cleaned_headers: list[str] = []
+                for item in raw_x_robots:
+                    if not isinstance(item, str) or _CONTROL_CHARS_RE.search(item):
+                        raise _PayloadError(HTTPStatus.BAD_REQUEST, "Invalid x_robots_tags.")
+                    total_header_bytes += len(item.encode("utf-8"))
+                    if total_header_bytes > MAX_X_ROBOTS_TOTAL_BYTES:
+                        raise _PayloadError(
+                            HTTPStatus.BAD_REQUEST,
+                            "x_robots_tags exceeds the allowed size limit.",
+                        )
+                    stripped = item.strip()
+                    if stripped:
+                        cleaned_headers.append(stripped)
+                preview_x_robots = tuple(cleaned_headers)
+            else:
+                preview_x_robots = ()
+
         filename = sanitize_filename(raw_filename if isinstance(raw_filename, str) else None)
         preview_html, meta_tag, can_apply_safely, unsafe_reason = prepare_meta_description_preview(
             raw_html,
             description,
         )
-        report = build_report(filename, preview_html)
+        report = build_report(
+            filename,
+            preview_html,
+            page_url=preview_page_url,
+            x_robots_tags=preview_x_robots,
+        )
         checks = report["checks"]
         description_passes = isinstance(checks, list) and any(
             isinstance(item, dict)

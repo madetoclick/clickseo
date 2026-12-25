@@ -45,6 +45,7 @@ class FetchResult:
     final_url: str
     html: str
     redirects: int
+    x_robots_tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -389,6 +390,20 @@ def _parse_content_type(header_value: str | None) -> tuple[str, str | None]:
     return msg.get_content_type().lower(), msg.get_content_charset()
 
 
+def _extract_x_robots_tags(response: http.client.HTTPResponse) -> tuple[str, ...]:
+    headers_obj = getattr(response, "headers", None)
+    raw_values: list[str] | None = None
+    if headers_obj is not None and hasattr(headers_obj, "get_all"):
+        raw_values = headers_obj.get_all("X-Robots-Tag")
+    if not raw_values:
+        single = response.getheader("X-Robots-Tag")
+        if single is not None:
+            raw_values = [single]
+    if not raw_values:
+        return ()
+    return tuple(value.strip() for value in raw_values if value and value.strip())
+
+
 def _read_limited_body(
     response: http.client.HTTPResponse,
     conn: http.client.HTTPConnection,
@@ -492,7 +507,13 @@ def fetch_html(
             except UnicodeDecodeError as exc:
                 raise FetchError("Response body is not valid UTF-8.") from exc
 
-            return FetchResult(final_url=target.url, html=html, redirects=redirects)
+            x_robots_tags = _extract_x_robots_tags(response)
+            return FetchResult(
+                final_url=target.url,
+                html=html,
+                redirects=redirects,
+                x_robots_tags=x_robots_tags,
+            )
         except FetchError:
             raise
         except TimeoutError as exc:

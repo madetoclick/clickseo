@@ -663,6 +663,53 @@ class TestCrawlSiteOffline(unittest.TestCase):
         self.assertEqual(result.audited_count, 1)
         self.assertTrue(any(s.reason == "duplicate_redirect" for s in result.skipped))
 
+    def test_crawl_resolves_canonical_after_redirect_and_checks_x_robots_tag(self) -> None:
+        def fake_fetch(url: str, *, redirect_validator=None) -> FetchResult:
+            del redirect_validator
+            if url == "https://example.com/":
+                return FetchResult(
+                    final_url="https://example.com/home",
+                    html=(
+                        '<html><head><title>Home</title><meta name="description" content="Home">'
+                        '<link rel="canonical" href="home"></head>'
+                        '<body><h1>Home</h1><a href="/private-header">Next</a></body></html>'
+                    ),
+                    redirects=1,
+                    x_robots_tags=("max-image-preview:large",),
+                )
+            return FetchResult(
+                final_url="https://example.com/private-header",
+                html=(
+                    '<html><head><title>Private</title><meta name="description" content="Private">'
+                    '<link rel="canonical" href="https://example.com/other"></head>'
+                    "<body><h1>Private</h1></body></html>"
+                ),
+                redirects=0,
+                x_robots_tags=("googlebot: noindex",),
+            )
+
+        result = crawl_site(
+            "https://example.com/",
+            max_pages=4,
+            robots_fetcher=lambda _u: _make_robots(None),
+            page_fetcher=fake_fetch,
+            sleep_fn=lambda _s: None,
+        )
+
+        self.assertEqual(result.audited_count, 2)
+        home_checks = {c.code: c for c in result.pages[0].checks}
+        self.assertEqual(home_checks["canonical_url"].status, "PASS")
+        self.assertIn("https://example.com/home", home_checks["canonical_url"].detail or "")
+        self.assertEqual(home_checks["indexability"].status, "PASS")
+        self.assertEqual(result.pages[0].issues, ())
+
+        priv_checks = {c.code: c for c in result.pages[1].checks}
+        self.assertEqual(priv_checks["canonical_url"].status, "REVIEW")
+        self.assertIn("another page", (priv_checks["canonical_url"].detail or "").lower())
+        self.assertEqual(priv_checks["indexability"].status, "REVIEW")
+        self.assertIn("googlebot-only", (priv_checks["indexability"].detail or "").lower())
+        self.assertEqual(result.pages[1].issues, ())
+
     def test_validates_max_pages_bounds(self) -> None:
         for bad in (0, -1, 11, 100, True, False):
             with self.subTest(bad=bad):
