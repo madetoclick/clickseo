@@ -133,6 +133,17 @@
 
       <p id="site-skipped-summary" class="result-meta site-skipped-summary" hidden></p>
       <div id="site-coverage-banner" class="alert alert-info" role="status" hidden></div>
+
+      <div id="site-broken-links-section" class="site-broken-section" aria-labelledby="site-broken-links-heading" hidden>
+        <div class="site-broken-header">
+          <h3 id="site-broken-links-heading" class="preview-subtitle">Broken internal links</h3>
+          <span id="site-broken-links-count" class="count-badge count-neutral"></span>
+        </div>
+        <p id="site-broken-links-empty" class="result-meta" hidden></p>
+        <p id="site-broken-links-note" class="result-meta" hidden></p>
+        <ul id="site-broken-links-list" class="check-list"></ul>
+      </div>
+
       <ul id="site-result-pages" class="check-list"></ul>
     </section>
 
@@ -279,6 +290,13 @@
     <section id="report-checks-section" class="print-section">
       <h2 class="print-heading">Check results</h2>
       <ul id="report-checks" class="print-check-list"></ul>
+    </section>
+
+    <section id="report-site-broken-section" class="print-site-group" hidden>
+      <h2 id="report-site-broken-heading" class="print-heading">Broken internal links</h2>
+      <p id="report-site-broken-empty" class="print-check-detail" hidden></p>
+      <p id="report-site-broken-note" class="print-check-detail" hidden></p>
+      <ul id="report-site-broken-list" class="print-check-list"></ul>
     </section>
 
     <section id="report-site-audited-section" class="print-site-group" hidden>

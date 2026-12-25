@@ -81,6 +81,22 @@ def sanitize_display_url(raw_url: str) -> str:
     return _USERINFO_RE.sub(r"\1", stripped)
 
 
+_ERROR_URL_RE = re.compile(r"https?://[^\s<>'\"]+", re.IGNORECASE)
+
+
+def sanitize_display_error(raw_error: str) -> str:
+    """Strip credentials, query strings, and fragments from URLs inside error text."""
+    cleaned = _CONTROL_CHARS_RE.sub("", raw_error).strip()
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        trimmed = token.rstrip(".,;:!?)")
+        suffix = token[len(trimmed):]
+        return f"{sanitize_display_url(trimmed)}{suffix}"
+
+    return _ERROR_URL_RE.sub(_replace, cleaned)
+
+
 def _normalize_http_url(raw_url: str) -> tuple[str | None, str | None]:
     """Validate and normalize an absolute HTTP(S) URL for comparison.
 

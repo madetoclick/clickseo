@@ -98,6 +98,11 @@ function createHarness(fetchImpl) {
     "site-result-counts",
     "site-skipped-summary",
     "site-coverage-banner",
+    "site-broken-links-section",
+    "site-broken-links-count",
+    "site-broken-links-empty",
+    "site-broken-links-note",
+    "site-broken-links-list",
     "site-result-pages",
     "site-print-report-btn",
     "results-section",
@@ -144,6 +149,11 @@ function createHarness(fetchImpl) {
     "report-site-coverage",
     "report-checks-section",
     "report-checks",
+    "report-site-broken-section",
+    "report-site-broken-heading",
+    "report-site-broken-empty",
+    "report-site-broken-note",
+    "report-site-broken-list",
     "report-site-audited-section",
     "report-site-audited-heading",
     "report-site-audited-list",
@@ -171,6 +181,9 @@ function createHarness(fetchImpl) {
   elements["site-result-meta"].hidden = true;
   elements["site-skipped-summary"].hidden = true;
   elements["site-coverage-banner"].hidden = true;
+  elements["site-broken-links-section"].hidden = true;
+  elements["site-broken-links-empty"].hidden = true;
+  elements["site-broken-links-note"].hidden = true;
   elements["results-section"].hidden = true;
   elements["result-meta"].hidden = true;
   elements["preview-section"].hidden = true;
@@ -193,6 +206,9 @@ function createHarness(fetchImpl) {
   elements["report-delay-row"].hidden = true;
   elements["report-skipped-row"].hidden = true;
   elements["report-site-coverage"].hidden = true;
+  elements["report-site-broken-section"].hidden = true;
+  elements["report-site-broken-empty"].hidden = true;
+  elements["report-site-broken-note"].hidden = true;
   elements["report-site-audited-section"].hidden = true;
   elements["report-site-failed-section"].hidden = true;
   elements["report-preview-section"].hidden = true;
@@ -1345,6 +1361,124 @@ async function run() {
     return;
   }
 
+  if (scenario === "broken_internal_links_dashboard_and_pdf_masking") {
+    let calls = 0;
+    const { elements } = createHarness(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              source: "site",
+              start_url: "https://example.com/",
+              max_pages: 5,
+              attempts: 4,
+              audited: 2,
+              skipped: 0,
+              failed: 2,
+              queued_remaining: 0,
+              crawl_delay: 0,
+              robots_status: 404,
+              skipped_reasons: [],
+              coverage_partial: true,
+              coverage_message: "Partial coverage — limited crawl.",
+              broken_links_count: 1,
+              link_tracking_truncated: true,
+              broken_links: [
+                {
+                  url: "https://user:pass@example.com/old?token=secret#a",
+                  status_code: 404,
+                  final_url: "https://user:pass@example.com/gone?dest=secret#b",
+                  source_pages: [
+                    "https://user:pass@example.com/?src1=secret#top",
+                    "https://example.com/about?src2=secret#nav",
+                  ],
+                  source_count: 3,
+                  sources_truncated: true,
+                },
+              ],
+              pages: [
+                { url: "https://example.com/", status: "audited", error: null, checks: THREE_PASSED },
+                { url: "https://example.com/about", status: "audited", error: null, checks: THREE_PASSED },
+                { url: "https://example.com/old?token=secret#a", status: "failed", error: "Request failed with HTTP 404 Not Found.", checks: [] },
+                { url: "https://example.com/timeout", status: "failed", error: "Request timed out.", checks: [] },
+              ],
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            source: "site",
+            start_url: "https://example.com/",
+            max_pages: 5,
+            attempts: 1,
+            audited: 1,
+            skipped: 0,
+            failed: 0,
+            queued_remaining: 0,
+            crawl_delay: 0,
+            robots_status: 404,
+            skipped_reasons: [],
+            coverage_partial: false,
+            coverage_message: "Limited crawl checked 1 page.",
+            broken_links_count: 0,
+            link_tracking_truncated: false,
+            broken_links: [],
+            pages: [{ url: "https://example.com/", status: "audited", error: null, checks: THREE_PASSED }],
+          };
+        },
+      };
+    });
+
+    await elements["mode-site-btn"].dispatch("click");
+    elements["site-url-input"].value = "https://example.com/";
+    await elements["audit-form"].dispatch("submit");
+
+    // Screen broken links section.
+    assert.equal(elements["site-broken-links-section"].hidden, false);
+    assert.equal(elements["site-broken-links-count"].textContent, "1 distinct target");
+    assert.equal(elements["site-broken-links-empty"].hidden, true);
+    assert.equal(elements["site-broken-links-note"].hidden, false);
+    assert.match(elements["site-broken-links-list"].textContent, /https:\/\/example\.com\/old → https:\/\/example\.com\/gone/);
+    assert.match(elements["site-broken-links-list"].textContent, /HTTP 404/);
+    assert.match(elements["site-broken-links-list"].textContent, /Linked from \(3; showing first 2\):/);
+    assert.doesNotMatch(elements["site-broken-links-list"].textContent, /user:pass|token=|dest=|src1=|src2=|#a|#b|#top|#nav/);
+
+    // PDF broken links section.
+    assert.equal(elements["report-site-broken-section"].hidden, false);
+    assert.equal(elements["report-site-broken-heading"].textContent, "Broken internal links (1 distinct target)");
+    assert.match(elements["report-site-broken-list"].textContent, /https:\/\/example\.com\/old → https:\/\/example\.com\/gone/);
+    assert.match(elements["report-site-broken-list"].textContent, /HTTP 404/);
+    assert.doesNotMatch(elements["report-site-broken-list"].textContent, /user:pass|token=|dest=|src1=|src2=|#a|#b|#top|#nav/);
+    assert.equal(elements["report-site-failed-section"].hidden, false);
+    assert.equal(elements["report-site-failed-list"].children.length, 2);
+
+    // Zero broken links shows honest scoped message (never implies full site).
+    await elements["audit-form"].dispatch("submit");
+    assert.equal(elements["site-broken-links-count"].textContent, "0 distinct targets");
+    assert.equal(elements["site-broken-links-empty"].hidden, false);
+    assert.equal(
+      elements["site-broken-links-empty"].textContent,
+      "No broken internal links detected in checked pages."
+    );
+    assert.equal(
+      elements["report-site-broken-empty"].textContent,
+      "No broken internal links detected in checked pages."
+    );
+
+    // Switching mode clears stale broken links from both screen and print report.
+    await elements["mode-file-btn"].dispatch("click");
+    assert.equal(elements["site-broken-links-section"].hidden, true);
+    assert.equal(elements["site-broken-links-list"].children.length, 0);
+    assert.equal(elements["report-site-broken-section"].hidden, true);
+    assert.equal(elements["report-site-broken-list"].children.length, 0);
+    return;
+  }
+
   if (scenario === "site_print_report_sanitizes_separates_failures_and_clears") {
     let fetchCalls = 0;
     const { elements, getPrintCalls } = createHarness(async () => {
@@ -1518,6 +1652,9 @@ class TestFrontendAuditFlow(unittest.TestCase):
 
     def test_visible_dashboard_masks_urls_and_errors_preserving_preview_context(self) -> None:
         self._run_scenario("visible_dashboard_masks_urls_and_errors_preserving_preview_context")
+
+    def test_broken_internal_links_dashboard_and_pdf_masking(self) -> None:
+        self._run_scenario("broken_internal_links_dashboard_and_pdf_masking")
 
     def test_site_print_report_sanitizes_separates_failures_and_clears(self) -> None:
         self._run_scenario("site_print_report_sanitizes_separates_failures_and_clears")
