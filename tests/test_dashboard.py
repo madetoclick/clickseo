@@ -4,14 +4,18 @@ import threading
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 from clickseo.dashboard import (
     HOST,
     MAX_INPUT_BYTES,
+    MAX_URL_REQUEST_BYTES,
     PORT,
     create_server,
     inject_meta_description,
     sanitize_filename,
 )
+from clickseo.fetch import FetchError, FetchResult
 
 
 class TestDashboardHelpers(unittest.TestCase):
@@ -247,6 +251,141 @@ class TestDashboardServer(unittest.TestCase):
                 )
                 self.assertEqual(status, expected_status)
                 self.assertIn(expected_text, json.loads(resp.decode("utf-8"))["error"].lower())
+
+    def test_rejects_unexpected_host_and_cross_origin_without_cors(self) -> None:
+        status, headers, body = self._request(
+            "GET",
+            "/",
+            headers={"Host": "evil.example:8765"},
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("host", json.loads(body.decode("utf-8"))["error"].lower())
+        self.assertNotIn("access-control-allow-origin", headers)
+
+        for extra_headers in (
+            {"Origin": "https://evil.example"},
+            {"Origin": "http://localhost:8765"},
+            {"Sec-Fetch-Site": "cross-site"},
+        ):
+            with self.subTest(headers=extra_headers):
+                req_headers = {"Content-Type": "application/json", **extra_headers}
+                status, headers, body = self._request(
+                    "POST",
+                    "/api/audit-url",
+                    body=json.dumps({"url": "https://example.com/"}).encode("utf-8"),
+                    headers=req_headers,
+                )
+                self.assertEqual(status, 403)
+                self.assertIn("cross-origin", json.loads(body.decode("utf-8"))["error"].lower())
+                self.assertNotIn("access-control-allow-origin", headers)
+
+    def test_audit_url_endpoint_reuses_fetch_and_audit_html_without_forwarding_cookies(self) -> None:
+        fetched_html = "<!doctype html><html><head><title>Example</title></head><body><h1>Hi</h1></body></html>"
+        fake_result = FetchResult(final_url="https://example.com/final", html=fetched_html, redirects=1)
+
+        with mock.patch("clickseo.dashboard.fetch_html", return_value=fake_result) as mock_fetch:
+            status, headers, body = self._request(
+                "POST",
+                "/api/audit-url",
+                body=json.dumps({"url": "https://example.com/start"}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": f"http://127.0.0.1:{self.port}",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Cookie": "session=secret-cookie",
+                    "Authorization": "Bearer secret-token",
+                },
+            )
+
+        mock_fetch.assert_called_once_with("https://example.com/start")
+        self.assertEqual(status, 200)
+        self.assertNotIn("access-control-allow-origin", headers)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["source"], "url")
+        self.assertEqual(data["final_url"], "https://example.com/final")
+        self.assertEqual(data["filename"], "https://example.com/final")
+        self.assertEqual(data["redirects"], 1)
+        self.assertEqual(data["passed"], 2)
+        self.assertEqual(data["missing"], 1)
+        self.assertEqual(data["html"], fetched_html)
+
+    def test_audit_url_omits_html_when_description_present(self) -> None:
+        fetched_html = (
+            "<!doctype html><html><head><title>Example</title>"
+            '<meta name="description" content="Desc"></head><body><h1>Hi</h1></body></html>'
+        )
+        fake_result = FetchResult(final_url="https://example.com/", html=fetched_html, redirects=0)
+
+        with mock.patch("clickseo.dashboard.fetch_html", return_value=fake_result):
+            status, _, body = self._request(
+                "POST",
+                "/api/audit-url",
+                body=json.dumps({"url": "https://example.com/"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["passed"], 3)
+        self.assertEqual(data["missing"], 0)
+        self.assertNotIn("html", data)
+
+    def test_audit_url_validates_content_type_size_body_and_fetch_errors(self) -> None:
+        status, _, body = self._request(
+            "POST",
+            "/api/audit-url",
+            body=b"url=https://example.com/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 415)
+
+        oversized = b"{" + b" " * MAX_URL_REQUEST_BYTES + b"}"
+        status, _, body = self._request(
+            "POST",
+            "/api/audit-url",
+            body=oversized,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 413)
+
+        bad_bodies = [
+            (b"\xff\xfe", "utf-8"),
+            (b"{bad-json", "json"),
+            (json.dumps({"url": "https://example.com/", "path": "/etc/passwd"}).encode("utf-8"), "only 'url'"),
+            (json.dumps({"url": "https://example.com/", "cookies": "a=b"}).encode("utf-8"), "only 'url'"),
+            (json.dumps({"other": "https://example.com/"}).encode("utf-8"), "only 'url'"),
+            (json.dumps({"url": "   "}).encode("utf-8"), "url"),
+        ]
+        for payload, expected_text in bad_bodies:
+            with self.subTest(payload=payload):
+                status, _, resp = self._request(
+                    "POST",
+                    "/api/audit-url",
+                    body=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(status, 400)
+                self.assertIn(expected_text, json.loads(resp.decode("utf-8"))["error"].lower())
+
+        with mock.patch("clickseo.dashboard.fetch_html", side_effect=FetchError("Non-public destination is not allowed.")):
+            status, _, resp = self._request(
+                "POST",
+                "/api/audit-url",
+                body=json.dumps({"url": "http://127.0.0.1/"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(status, 400)
+        self.assertIn("non-public", json.loads(resp.decode("utf-8"))["error"].lower())
+
+    def test_preview_fix_rejects_non_json_content_type(self) -> None:
+        status, _, body = self._request(
+            "POST",
+            "/api/preview-fix",
+            body=b"plain text",
+            headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(status, 415)
+        self.assertIn("application/json", json.loads(body.decode("utf-8"))["error"].lower())
 
 
 if __name__ == "__main__":

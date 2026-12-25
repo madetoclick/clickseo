@@ -1,18 +1,27 @@
 (() => {
   const MAX_BYTES = 2 * 1024 * 1024;
 
+  const modeFileBtn = document.getElementById("mode-file-btn");
+  const modeUrlBtn = document.getElementById("mode-url-btn");
+  const modeDescription = document.getElementById("mode-description");
+  const filePanel = document.getElementById("file-panel");
+  const urlPanel = document.getElementById("url-panel");
+
   const auditForm = document.getElementById("audit-form");
   const fileInput = document.getElementById("html-file");
+  const urlInput = document.getElementById("url-input");
   const selectedFileLabel = document.getElementById("selected-file-label");
   const runAuditBtn = document.getElementById("run-audit-btn");
   const errorBanner = document.getElementById("error-banner");
 
   const resultsSection = document.getElementById("results-section");
   const resultFilename = document.getElementById("result-filename");
+  const resultMeta = document.getElementById("result-meta");
   const resultCounts = document.getElementById("result-counts");
   const resultChecks = document.getElementById("result-checks");
 
   const previewSection = document.getElementById("preview-section");
+  const previewUnavailableNote = document.getElementById("preview-unavailable-note");
   const previewForm = document.getElementById("preview-form");
   const descriptionInput = document.getElementById("description-input");
   const descriptionLength = document.getElementById("description-length");
@@ -23,12 +32,19 @@
   const previewMetaTag = document.getElementById("preview-meta-tag");
   const previewChecks = document.getElementById("preview-checks");
 
+  const FILE_MODE_DESCRIPTION =
+    "Choose a local UTF-8 HTML file (up to 2 MiB) to check its title, meta description, and H1. Uploaded HTML is inspected as text only—never executed, rendered, or saved.";
+  const URL_MODE_DESCRIPTION = "Checks one page's HTML. JavaScript is not run.";
+
   const FILE_CHANGED_MESSAGE =
     "This file may have changed. Choose it again, then run the audit.";
   const FILE_READ_ERROR_MESSAGE =
     "Could not read this file. Choose it again, then run the audit.";
   const NETWORK_ERROR_MESSAGE = "Could not reach the local ClickSEO server.";
+  const PREVIEW_UNAVAILABLE_MESSAGE =
+    "Meta description preview is unavailable for this audit because the fetched HTML was not returned. Audit results are unaffected.";
 
+  let activeMode = "file";
   let lastAuditedHtml = null;
   let lastAuditedFilename = null;
   let auditRequestId = 0;
@@ -100,13 +116,51 @@
 
     resultsSection.hidden = true;
     resultFilename.textContent = "";
+    resultMeta.textContent = "";
+    resultMeta.hidden = true;
     resultCounts.textContent = "";
     resultChecks.textContent = "";
 
     previewSection.hidden = true;
+    previewUnavailableNote.textContent = "";
+    previewUnavailableNote.hidden = true;
+    previewForm.hidden = false;
     descriptionInput.value = "";
     updateCharCount();
     clearPreviewOutput();
+  }
+
+  function setMode(nextMode, moveFocus = false) {
+    if (nextMode !== "file" && nextMode !== "url") {
+      return;
+    }
+    const modeChanged = activeMode !== nextMode;
+    activeMode = nextMode;
+
+    const isFile = activeMode === "file";
+    modeFileBtn.setAttribute("aria-selected", isFile ? "true" : "false");
+    modeFileBtn.tabIndex = isFile ? 0 : -1;
+    modeFileBtn.className = isFile ? "mode-tab is-active" : "mode-tab";
+
+    modeUrlBtn.setAttribute("aria-selected", isFile ? "false" : "true");
+    modeUrlBtn.tabIndex = isFile ? -1 : 0;
+    modeUrlBtn.className = isFile ? "mode-tab" : "mode-tab is-active";
+
+    filePanel.hidden = !isFile;
+    urlPanel.hidden = isFile;
+    modeDescription.textContent = isFile ? FILE_MODE_DESCRIPTION : URL_MODE_DESCRIPTION;
+
+    if (modeChanged) {
+      clearError(errorBanner);
+      clearAuditState();
+    }
+
+    if (moveFocus) {
+      const target = isFile ? modeFileBtn : modeUrlBtn;
+      if (target && typeof target.focus === "function") {
+        target.focus();
+      }
+    }
   }
 
   function renderCounts(container, report) {
@@ -160,28 +214,66 @@
     descriptionLength.textContent = count === 1 ? "1 character" : `${count} characters`;
   }
 
-  fileInput.addEventListener("change", () => {
-    clearError(errorBanner);
-    cancelPendingAudit();
-    clearPreviewOutput();
-    const file = fileInput.files && fileInput.files[0];
-    if (!file) {
-      selectedFileLabel.textContent = "No file selected";
-      return;
+  function handleTabKeydown(event) {
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      setMode(activeMode === "file" ? "url" : "file", true);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setMode("file", true);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setMode("url", true);
     }
-    selectedFileLabel.textContent = file.name;
-  });
+  }
 
-  descriptionInput.addEventListener("input", () => {
-    clearPreviewOutput();
+  function renderAuditSuccess(displayTarget, payload, cachedHtml, metaText) {
+    resultFilename.textContent = displayTarget;
+    if (metaText) {
+      resultMeta.textContent = metaText;
+      resultMeta.hidden = false;
+    } else {
+      resultMeta.textContent = "";
+      resultMeta.hidden = true;
+    }
+    renderCounts(resultCounts, payload);
+    renderChecks(resultChecks, payload.checks);
+    resultsSection.hidden = false;
+
+    const missingDescription = payload.checks.some(
+      (check) => check.code === "missing_description" && check.status === "MISSING"
+    );
+    descriptionInput.value = "";
     updateCharCount();
-  });
 
-  auditForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    clearError(errorBanner);
-    clearAuditState();
+    if (missingDescription) {
+      previewSection.hidden = false;
+      if (typeof cachedHtml === "string") {
+        lastAuditedHtml = cachedHtml;
+        lastAuditedFilename = displayTarget;
+        previewUnavailableNote.textContent = "";
+        previewUnavailableNote.hidden = true;
+        previewForm.hidden = false;
+      } else {
+        lastAuditedHtml = null;
+        lastAuditedFilename = null;
+        previewUnavailableNote.textContent = PREVIEW_UNAVAILABLE_MESSAGE;
+        previewUnavailableNote.hidden = false;
+        previewForm.hidden = true;
+      }
+    } else {
+      lastAuditedHtml = typeof cachedHtml === "string" ? cachedHtml : null;
+      lastAuditedFilename = lastAuditedHtml !== null ? displayTarget : null;
+      previewSection.hidden = true;
+      previewUnavailableNote.textContent = "";
+      previewUnavailableNote.hidden = true;
+      previewForm.hidden = false;
+    }
 
+    clearPreviewOutput();
+  }
+
+  async function runFileAudit() {
     const file = fileInput.files && fileInput.files[0];
     if (!file) {
       showError(errorBanner, "Please choose a local UTF-8 HTML file first.");
@@ -276,21 +368,7 @@
       return;
     }
 
-    lastAuditedHtml = decodedHtml;
-    lastAuditedFilename = payload.filename;
-
-    resultFilename.textContent = payload.filename;
-    renderCounts(resultCounts, payload);
-    renderChecks(resultChecks, payload.checks);
-    resultsSection.hidden = false;
-
-    const missingDescription = payload.checks.some(
-      (check) => check.code === "missing_description" && check.status === "MISSING"
-    );
-    previewSection.hidden = !missingDescription;
-    descriptionInput.value = "";
-    updateCharCount();
-    clearPreviewOutput();
+    renderAuditSuccess(payload.filename, payload, decodedHtml, "");
 
     if (requestId === auditRequestId) {
       isAuditLoading = false;
@@ -299,6 +377,115 @@
       runAuditBtn.textContent = "Run audit";
       updatePreviewButtonState();
     }
+  }
+
+  async function runUrlAudit() {
+    const rawUrl = urlInput.value.trim();
+    if (!rawUrl) {
+      showError(errorBanner, "Please enter a public HTTP(S) URL.");
+      return;
+    }
+
+    const requestId = ++auditRequestId;
+    const controller = new AbortController();
+    auditAbortController = controller;
+    isAuditLoading = true;
+    runAuditBtn.disabled = true;
+    runAuditBtn.textContent = "Auditing…";
+    updatePreviewButtonState();
+
+    let response;
+    try {
+      response = await fetch("/api/audit-url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: rawUrl }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (requestId !== auditRequestId || (err && err.name === "AbortError")) {
+        return;
+      }
+      clearAuditState();
+      showError(errorBanner, NETWORK_ERROR_MESSAGE);
+      return;
+    }
+
+    const payload = await response.json().catch(() => ({}));
+    if (requestId !== auditRequestId) {
+      return;
+    }
+
+    if (!response.ok) {
+      clearAuditState();
+      showError(
+        errorBanner,
+        payload.error || "URL audit failed. Please check the URL and try again."
+      );
+      return;
+    }
+
+    if (!payload || !Array.isArray(payload.checks)) {
+      clearAuditState();
+      showError(errorBanner, "Received an invalid response from the local ClickSEO server.");
+      return;
+    }
+
+    const finalUrl = payload.final_url || payload.filename || rawUrl;
+    const redirects = typeof payload.redirects === "number" ? payload.redirects : 0;
+    const metaText =
+      redirects > 0
+        ? `Final URL after ${redirects} redirect${redirects === 1 ? "" : "s"}`
+        : "Final audited URL";
+    const cachedHtml = typeof payload.html === "string" ? payload.html : null;
+
+    renderAuditSuccess(finalUrl, payload, cachedHtml, metaText);
+
+    if (requestId === auditRequestId) {
+      isAuditLoading = false;
+      auditAbortController = null;
+      runAuditBtn.disabled = false;
+      runAuditBtn.textContent = "Run audit";
+      updatePreviewButtonState();
+    }
+  }
+
+  modeFileBtn.addEventListener("click", () => setMode("file"));
+  modeUrlBtn.addEventListener("click", () => setMode("url"));
+  modeFileBtn.addEventListener("keydown", handleTabKeydown);
+  modeUrlBtn.addEventListener("keydown", handleTabKeydown);
+
+  fileInput.addEventListener("change", () => {
+    clearError(errorBanner);
+    clearAuditState();
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) {
+      selectedFileLabel.textContent = "No file selected";
+      return;
+    }
+    selectedFileLabel.textContent = file.name;
+  });
+
+  urlInput.addEventListener("input", () => {
+    clearError(errorBanner);
+    clearAuditState();
+  });
+
+  descriptionInput.addEventListener("input", () => {
+    clearPreviewOutput();
+    updateCharCount();
+  });
+
+  auditForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    clearError(errorBanner);
+    clearAuditState();
+
+    if (activeMode === "url") {
+      await runUrlAudit();
+    } else {
+      await runFileAudit();
+    }
   });
 
   previewForm.addEventListener("submit", async (event) => {
@@ -306,7 +493,7 @@
     clearError(previewErrorBanner);
 
     if (lastAuditedHtml === null || lastAuditedFilename === null) {
-      showError(previewErrorBanner, "Run an audit on a local HTML file first.");
+      showError(previewErrorBanner, "Run an audit first.");
       return;
     }
 

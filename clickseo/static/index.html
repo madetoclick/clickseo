@@ -19,19 +19,58 @@
 
   <main class="container main-content">
     <section class="card upload-card" aria-labelledby="upload-heading">
-      <h1 id="upload-heading" class="section-title">Local HTML Audit</h1>
-      <p class="section-subtitle">
+      <div class="upload-header">
+        <h1 id="upload-heading" class="section-title">HTML Audit</h1>
+        <div class="mode-toggle" role="tablist" aria-label="Audit source">
+          <button
+            id="mode-file-btn"
+            class="mode-tab is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="file-panel"
+            tabindex="0"
+          >HTML file</button>
+          <button
+            id="mode-url-btn"
+            class="mode-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="url-panel"
+            tabindex="-1"
+          >Website URL</button>
+        </div>
+      </div>
+
+      <p id="mode-description" class="section-subtitle">
         Choose a local UTF-8 HTML file (up to 2 MiB) to check its title, meta description, and H1.
         Uploaded HTML is inspected as text only—never executed, rendered, or saved.
       </p>
 
       <form id="audit-form" class="audit-form" novalidate>
-        <div class="file-controls">
-          <label class="file-picker" for="html-file">
-            <input id="html-file" type="file" accept=".html,.htm,text/html">
-            <span class="file-picker-btn">Choose HTML file</span>
-            <span id="selected-file-label" class="file-picker-name">No file selected</span>
-          </label>
+        <div class="audit-controls">
+          <div id="file-panel" class="input-panel" role="tabpanel" aria-labelledby="mode-file-btn">
+            <label class="file-picker" for="html-file">
+              <input id="html-file" type="file" accept=".html,.htm,text/html">
+              <span class="file-picker-btn">Choose HTML file</span>
+              <span id="selected-file-label" class="file-picker-name">No file selected</span>
+            </label>
+          </div>
+
+          <div id="url-panel" class="input-panel" role="tabpanel" aria-labelledby="mode-url-btn" hidden>
+            <label class="sr-only" for="url-input">Website URL</label>
+            <input
+              id="url-input"
+              class="text-input url-input"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="https://example.com/"
+            >
+          </div>
+
           <button id="run-audit-btn" class="btn btn-primary" type="submit">Run audit</button>
         </div>
       </form>
@@ -44,6 +83,7 @@
         <div>
           <h2 id="results-heading" class="card-title">Original audit</h2>
           <p id="result-filename" class="filename-label"></p>
+          <p id="result-meta" class="result-meta" hidden></p>
         </div>
         <div id="result-counts" class="count-group" aria-live="polite"></div>
       </div>
@@ -56,10 +96,12 @@
         <div>
           <h2 id="preview-heading" class="card-title">Meta description fix preview</h2>
           <p class="section-subtitle preview-note">
-            Temporary in-memory preview only. Your original file is never modified or saved.
+            Temporary in-memory preview only. Original files and websites are never modified or saved.
           </p>
         </div>
       </div>
+
+      <div id="preview-unavailable-note" class="alert alert-info" role="status" hidden></div>
 
       <form id="preview-form" class="preview-form" novalidate>
         <label class="field-label" for="description-input">Proposed meta description</label>
@@ -94,7 +136,7 @@
   </main>
 
   <footer class="container site-footer">
-    <p>Local-first · Runs only on 127.0.0.1:8765 · No external services or file writes.</p>
+    <p>Local-first dashboard on 127.0.0.1:8765 · URL mode fetches one public page on request · No file writes.</p>
   </footer>
 
   <script src="/static/app.js"></script>

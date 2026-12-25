@@ -11,10 +11,12 @@ from urllib.parse import unquote
 
 from clickseo.__main__ import CHECKS
 from clickseo.audit import audit_html
+from clickseo.fetch import FetchError, fetch_html
 
 HOST = "127.0.0.1"
 PORT = 8765
 MAX_INPUT_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_URL_REQUEST_BYTES = 8 * 1024  # 8 KiB
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 STATIC_ROUTES: dict[str, tuple[str, str]] = {
@@ -33,6 +35,7 @@ SECURITY_HEADERS = {
     "Cache-Control": "no-store",
 }
 
+ALLOWED_FETCH_SITES = {"same-origin", "none"}
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -124,7 +127,12 @@ class _PayloadError(Exception):
         self.message = message
 
 
-def _read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
+def _read_request_body(
+    handler: BaseHTTPRequestHandler,
+    *,
+    max_bytes: int = MAX_INPUT_BYTES,
+    limit_message: str = "File exceeds the 2 MiB size limit.",
+) -> bytes:
     raw_length = handler.headers.get("Content-Length")
     if raw_length is None:
         raise _PayloadError(
@@ -144,10 +152,10 @@ def _read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
             HTTPStatus.BAD_REQUEST,
             "Invalid Content-Length header.",
         )
-    if length > MAX_INPUT_BYTES:
-        # Drain a bounded amount so clients sending slightly oversized files
+    if length > max_bytes:
+        # Drain a bounded amount so clients sending slightly oversized bodies
         # can read the 413 JSON response instead of hitting BrokenPipeError.
-        remaining = min(length, MAX_INPUT_BYTES + 1024 * 1024)
+        remaining = min(length, max_bytes + 1024 * 1024)
         while remaining > 0:
             chunk = handler.rfile.read(min(remaining, 65536))
             if not chunk:
@@ -155,14 +163,14 @@ def _read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
             remaining -= len(chunk)
         raise _PayloadError(
             HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-            "File exceeds the 2 MiB size limit.",
+            limit_message,
         )
 
     body = handler.rfile.read(length)
-    if len(body) > MAX_INPUT_BYTES:
+    if len(body) > max_bytes:
         raise _PayloadError(
             HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-            "File exceeds the 2 MiB size limit.",
+            limit_message,
         )
     return body
 
@@ -176,6 +184,31 @@ def _decode_utf8(body: bytes, error_message: str) -> str:
 
 class DashboardHandler(BaseHTTPRequestHandler):
     server_version = "ClickSEODashboard"
+
+    def _expected_host(self) -> str:
+        port = self.server.server_address[1]
+        return f"{HOST}:{port}"
+
+    def _expected_origin(self) -> str:
+        return f"http://{self._expected_host()}"
+
+    def _validate_host(self) -> None:
+        host = (self.headers.get("Host") or "").strip().lower()
+        expected = self._expected_host().lower()
+        if host != expected:
+            raise _PayloadError(HTTPStatus.FORBIDDEN, "Invalid Host header.")
+
+    def _validate_same_origin(self) -> None:
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.strip().lower() != self._expected_origin().lower():
+            raise _PayloadError(HTTPStatus.FORBIDDEN, "Cross-origin requests are not allowed.")
+
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        if fetch_site is not None and fetch_site.strip().lower() not in ALLOWED_FETCH_SITES:
+            raise _PayloadError(HTTPStatus.FORBIDDEN, "Cross-origin requests are not allowed.")
+
+    def _content_type(self) -> str:
+        return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
 
     def _send_bytes(
         self,
@@ -199,6 +232,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_json(status, {"error": message})
 
     def do_GET(self) -> None:
+        try:
+            self._validate_host()
+        except _PayloadError as exc:
+            self.close_connection = True
+            self._send_error_json(exc.status, exc.message)
+            return
+
         route = STATIC_ROUTES.get(self.path)
         if route is None:
             self._send_error_json(HTTPStatus.NOT_FOUND, "Not found.")
@@ -219,8 +259,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
+            self._validate_host()
+            self._validate_same_origin()
             if self.path == "/api/audit":
                 self._handle_audit()
+            elif self.path == "/api/audit-url":
+                self._handle_audit_url()
             elif self.path == "/api/preview-fix":
                 self._handle_preview_fix()
             else:
@@ -230,8 +274,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_error_json(exc.status, exc.message)
 
     def _handle_audit(self) -> None:
-        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-        if content_type == "application/json":
+        if self._content_type() == "application/json":
             raise _PayloadError(
                 HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
                 "Send raw UTF-8 HTML file bytes to /api/audit (server-side file paths are not accepted).",
@@ -245,7 +288,62 @@ class DashboardHandler(BaseHTTPRequestHandler):
         filename = sanitize_filename(self.headers.get("X-Filename"))
         self._send_json(HTTPStatus.OK, build_report(filename, html))
 
+    def _handle_audit_url(self) -> None:
+        if self._content_type() != "application/json":
+            raise _PayloadError(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json.",
+            )
+
+        body = _read_request_body(
+            self,
+            max_bytes=MAX_URL_REQUEST_BYTES,
+            limit_message="Request body exceeds the 8 KiB size limit.",
+        )
+        text = _decode_utf8(body, "Request body is not valid UTF-8.")
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise _PayloadError(HTTPStatus.BAD_REQUEST, "Request body must be valid JSON.") from exc
+
+        if not isinstance(data, dict) or set(data.keys()) != {"url"}:
+            raise _PayloadError(
+                HTTPStatus.BAD_REQUEST,
+                "Request body must be a JSON object containing only 'url'.",
+            )
+
+        raw_url = data.get("url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            raise _PayloadError(HTTPStatus.BAD_REQUEST, "Please enter an HTTP(S) URL.")
+
+        try:
+            result = fetch_html(raw_url.strip())
+        except FetchError as exc:
+            raise _PayloadError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+
+        report = build_report(result.final_url, result.html)
+        checks = report["checks"]
+        missing_description = isinstance(checks, list) and any(
+            isinstance(item, dict)
+            and item.get("code") == "missing_description"
+            and item.get("status") == "MISSING"
+            for item in checks
+        )
+        report["source"] = "url"
+        report["final_url"] = result.final_url
+        report["redirects"] = result.redirects
+        # Return fetched HTML only in memory when needed for meta description fix preview.
+        if missing_description:
+            report["html"] = result.html
+        self._send_json(HTTPStatus.OK, report)
+
     def _handle_preview_fix(self) -> None:
+        if self._content_type() != "application/json":
+            raise _PayloadError(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json.",
+            )
+
         body = _read_request_body(self)
         text = _decode_utf8(body, "Request body is not valid UTF-8.")
         try:

@@ -13,6 +13,7 @@ const appCode = fs.readFileSync(process.argv[1], "utf8");
 
 function makeElement(id) {
   const listeners = new Map();
+  const attributes = new Map();
   const el = {
     id,
     hidden: false,
@@ -20,10 +21,21 @@ function makeElement(id) {
     value: "",
     textContent: "",
     className: "",
+    tabIndex: 0,
     files: [],
     children: [],
+    focused: false,
     addEventListener(type, fn) {
       listeners.set(type, fn);
+    },
+    setAttribute(name, value) {
+      attributes.set(name, value);
+    },
+    getAttribute(name) {
+      return attributes.get(name);
+    },
+    focus() {
+      this.focused = true;
     },
     async dispatch(type, event = { preventDefault() {} }) {
       const fn = listeners.get(type);
@@ -43,16 +55,24 @@ function makeElement(id) {
 
 function createHarness(fetchImpl) {
   const ids = [
+    "mode-file-btn",
+    "mode-url-btn",
+    "mode-description",
+    "file-panel",
+    "url-panel",
     "audit-form",
     "html-file",
+    "url-input",
     "selected-file-label",
     "run-audit-btn",
     "error-banner",
     "results-section",
     "result-filename",
+    "result-meta",
     "result-counts",
     "result-checks",
     "preview-section",
+    "preview-unavailable-note",
     "preview-form",
     "description-input",
     "description-length",
@@ -64,8 +84,13 @@ function createHarness(fetchImpl) {
     "preview-checks",
   ];
   const elements = Object.fromEntries(ids.map((id) => [id, makeElement(id)]));
+  elements["file-panel"].hidden = false;
+  elements["url-panel"].hidden = true;
   elements["results-section"].hidden = true;
+  elements["result-meta"].hidden = true;
   elements["preview-section"].hidden = true;
+  elements["preview-unavailable-note"].hidden = true;
+  elements["preview-form"].hidden = false;
   elements["preview-output"].hidden = true;
   elements["error-banner"].hidden = true;
   elements["preview-error-banner"].hidden = true;
@@ -353,6 +378,169 @@ async function run() {
     return;
   }
 
+  if (scenario === "url_audit_and_preview_without_second_fetch") {
+    const calls = [];
+    const fetchedHtml = "<!doctype html><html><head><title>URL</title></head><body><h1>Hi</h1></body></html>";
+    const { elements } = createHarness(async (url, opts) => {
+      calls.push({ url, body: opts.body });
+      if (url === "/api/audit-url") {
+        return {
+          ok: true,
+          async json() {
+            return {
+              source: "url",
+              filename: "https://example.com/final",
+              final_url: "https://example.com/final",
+              redirects: 2,
+              passed: 2,
+              missing: 1,
+              total: 3,
+              checks: TWO_PASSED,
+              html: fetchedHtml,
+            };
+          },
+        };
+      }
+      if (url === "/api/preview-fix") {
+        return {
+          ok: true,
+          async json() {
+            return {
+              meta_tag: '<meta name="description" content="Sample">',
+              report: { filename: "https://example.com/final", passed: 3, missing: 0, total: 3, checks: THREE_PASSED },
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    // Switch to URL mode and verify copy + tab state.
+    await elements["mode-url-btn"].dispatch("click");
+    assert.equal(elements["mode-url-btn"].getAttribute("aria-selected"), "true");
+    assert.equal(elements["mode-file-btn"].getAttribute("aria-selected"), "false");
+    assert.equal(elements["file-panel"].hidden, true);
+    assert.equal(elements["url-panel"].hidden, false);
+    assert.equal(
+      elements["mode-description"].textContent,
+      "Checks one page's HTML. JavaScript is not run."
+    );
+
+    // Run URL audit.
+    elements["url-input"].value = "https://example.com/start";
+    await elements["audit-form"].dispatch("submit");
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "/api/audit-url");
+    assert.equal(elements["result-filename"].textContent, "https://example.com/final");
+    assert.match(elements["result-meta"].textContent, /2 redirects/);
+    assert.match(elements["result-counts"].textContent, /2 passed/);
+    assert.equal(elements["preview-section"].hidden, false);
+    assert.equal(elements["preview-unavailable-note"].hidden, true);
+    assert.equal(elements["preview-form"].hidden, false);
+
+    // Preview fix reuses the exact fetched HTML and does NOT fetch /api/audit-url again.
+    elements["description-input"].value = "Sample";
+    await elements["description-input"].dispatch("input");
+    assert.equal(elements["preview-fix-btn"].disabled, false);
+    await elements["preview-form"].dispatch("submit");
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].url, "/api/preview-fix");
+    assert.equal(JSON.parse(calls[1].body).html, fetchedHtml);
+    assert.equal(elements["preview-output"].hidden, false);
+    assert.match(elements["preview-counts"].textContent, /3 passed/);
+
+    // Editing URL input clears old results, preview, and cached HTML immediately.
+    elements["url-input"].value = "https://example.com/other";
+    await elements["url-input"].dispatch("input");
+    assert.equal(elements["results-section"].hidden, true);
+    assert.equal(elements["preview-section"].hidden, true);
+    assert.equal(elements["preview-output"].hidden, true);
+    assert.equal(elements["preview-fix-btn"].disabled, true);
+    return;
+  }
+
+  if (scenario === "url_audit_without_html_explains_preview_unavailable") {
+    const { elements } = createHarness(async () => ({
+      ok: true,
+      async json() {
+        return {
+          source: "url",
+          filename: "https://example.com/",
+          final_url: "https://example.com/",
+          redirects: 0,
+          passed: 2,
+          missing: 1,
+          total: 3,
+          checks: TWO_PASSED,
+        };
+      },
+    }));
+
+    await elements["mode-url-btn"].dispatch("click");
+    elements["url-input"].value = "https://example.com/";
+    await elements["audit-form"].dispatch("submit");
+
+    assert.equal(elements["results-section"].hidden, false);
+    assert.match(elements["result-counts"].textContent, /2 passed/);
+    assert.equal(elements["preview-section"].hidden, false);
+    assert.equal(elements["preview-unavailable-note"].hidden, false);
+    assert.match(elements["preview-unavailable-note"].textContent, /unavailable/i);
+    assert.equal(elements["preview-form"].hidden, true);
+    return;
+  }
+
+  if (scenario === "mode_switch_clears_state_and_ignores_stale_url_response") {
+    let resolveUrlAudit;
+    let urlSignal;
+    const { elements } = createHarness((url, opts) => {
+      if (url === "/api/audit-url") {
+        urlSignal = opts.signal;
+        return new Promise((resolve) => {
+          resolveUrlAudit = resolve;
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    await elements["mode-url-btn"].dispatch("click");
+    elements["url-input"].value = "https://example.com/";
+    const pending = elements["audit-form"].dispatch("submit");
+    assert.equal(elements["run-audit-btn"].disabled, true);
+
+    // Switch back to file mode via ArrowLeft while URL request is in flight.
+    await elements["mode-url-btn"].dispatch("keydown", {
+      key: "ArrowLeft",
+      preventDefault() {},
+    });
+    assert.equal(elements["mode-file-btn"].getAttribute("aria-selected"), "true");
+    assert.equal(elements["mode-file-btn"].focused, true);
+    assert.equal(urlSignal.aborted, true);
+    assert.equal(elements["run-audit-btn"].disabled, false);
+
+    // Late URL response must NOT show stale URL results in file mode.
+    resolveUrlAudit({
+      ok: true,
+      async json() {
+        return {
+          source: "url",
+          filename: "https://example.com/",
+          final_url: "https://example.com/",
+          redirects: 0,
+          passed: 3,
+          missing: 0,
+          total: 3,
+          checks: THREE_PASSED,
+        };
+      },
+    });
+    await pending;
+    assert.equal(elements["results-section"].hidden, true);
+    assert.equal(elements["result-filename"].textContent, "");
+    return;
+  }
+
   throw new Error(`Unknown scenario: ${scenario}`);
 }
 
@@ -394,6 +582,15 @@ class TestFrontendAuditFlow(unittest.TestCase):
 
     def test_stale_file_read_does_not_fetch(self) -> None:
         self._run_scenario("stale_file_read_never_fetches")
+
+    def test_url_audit_and_preview_without_second_fetch(self) -> None:
+        self._run_scenario("url_audit_and_preview_without_second_fetch")
+
+    def test_url_audit_without_html_explains_preview_unavailable(self) -> None:
+        self._run_scenario("url_audit_without_html_explains_preview_unavailable")
+
+    def test_mode_switch_clears_state_and_ignores_stale_url_response(self) -> None:
+        self._run_scenario("mode_switch_clears_state_and_ignores_stale_url_response")
 
 
 if __name__ == "__main__":
