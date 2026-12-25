@@ -123,7 +123,12 @@
           <p id="site-result-url" class="filename-label"></p>
           <p id="site-result-meta" class="result-meta" hidden></p>
         </div>
-        <div id="site-result-counts" class="count-group" aria-live="polite"></div>
+        <div class="result-header-actions">
+          <div id="site-result-counts" class="count-group" aria-live="polite"></div>
+          <button id="site-print-report-btn" class="btn btn-secondary btn-compact" type="button" hidden disabled>
+            Print / Save as PDF
+          </button>
+        </div>
       </div>
 
       <p id="site-skipped-summary" class="result-meta site-skipped-summary" hidden></p>
@@ -226,8 +231,8 @@
         </div>
         <span class="print-date-label">Audit date: <span id="report-date"></span></span>
       </div>
-      <h1 class="print-title">SEO Audit Report</h1>
-      <p class="print-scope">
+      <h1 id="report-title" class="print-title">SEO Audit Report</h1>
+      <p id="report-scope" class="print-scope">
         Read-only check of Title, Meta description, and H1 in the audited HTML. JavaScript is not executed.
       </p>
     </header>
@@ -246,16 +251,44 @@
           <dt>Redirects</dt>
           <dd id="report-redirects"></dd>
         </div>
+        <div id="report-limit-row" class="print-meta-item" hidden>
+          <dt>Page limit</dt>
+          <dd id="report-limit"></dd>
+        </div>
+        <div id="report-attempts-row" class="print-meta-item" hidden>
+          <dt>Attempts</dt>
+          <dd id="report-attempts"></dd>
+        </div>
+        <div id="report-delay-row" class="print-meta-item" hidden>
+          <dt>Crawl delay</dt>
+          <dd id="report-delay"></dd>
+        </div>
         <div class="print-meta-item">
           <dt>Summary</dt>
           <dd id="report-summary"></dd>
         </div>
+        <div id="report-skipped-row" class="print-meta-item print-meta-target" hidden>
+          <dt>Skip reasons</dt>
+          <dd id="report-skipped" class="print-wrap"></dd>
+        </div>
       </dl>
     </section>
 
-    <section class="print-section">
+    <p id="report-site-coverage" class="print-coverage-note" hidden></p>
+
+    <section id="report-checks-section" class="print-section">
       <h2 class="print-heading">Check results</h2>
       <ul id="report-checks" class="print-check-list"></ul>
+    </section>
+
+    <section id="report-site-audited-section" class="print-site-group" hidden>
+      <h2 id="report-site-audited-heading" class="print-heading">Audited pages</h2>
+      <ul id="report-site-audited-list" class="print-check-list"></ul>
+    </section>
+
+    <section id="report-site-failed-section" class="print-site-group" hidden>
+      <h2 id="report-site-failed-heading" class="print-heading">Failed pages</h2>
+      <ul id="report-site-failed-list" class="print-check-list"></ul>
     </section>
 
     <section id="report-preview-section" class="print-section print-preview-section" hidden>

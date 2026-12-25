@@ -14,13 +14,20 @@ const appCode = fs.readFileSync(process.argv[1], "utf8");
 function makeElement(id) {
   const listeners = new Map();
   const attributes = new Map();
+  let text = "";
   const el = {
     id,
     hidden: false,
     disabled: false,
     checked: false,
     value: "",
-    textContent: "",
+    get textContent() {
+      return text;
+    },
+    set textContent(next) {
+      text = String(next ?? "");
+      this.children = [];
+    },
     className: "",
     tabIndex: 0,
     href: "",
@@ -59,7 +66,7 @@ function makeElement(id) {
     },
     append(...nodes) {
       this.children.push(...nodes);
-      this.textContent = this.children
+      text = this.children
         .map((n) => (typeof n === "string" ? n : n.textContent || ""))
         .join(" ");
     },
@@ -92,6 +99,7 @@ function createHarness(fetchImpl) {
     "site-skipped-summary",
     "site-coverage-banner",
     "site-result-pages",
+    "site-print-report-btn",
     "results-section",
     "result-filename",
     "result-meta",
@@ -116,14 +124,32 @@ function createHarness(fetchImpl) {
     "download-fixed-btn",
     "print-report-btn",
     "print-report",
+    "report-title",
+    "report-scope",
     "report-date",
     "report-source",
     "report-target-label",
     "report-target",
     "report-redirect-row",
     "report-redirects",
+    "report-limit-row",
+    "report-limit",
+    "report-attempts-row",
+    "report-attempts",
+    "report-delay-row",
+    "report-delay",
     "report-summary",
+    "report-skipped-row",
+    "report-skipped",
+    "report-site-coverage",
+    "report-checks-section",
     "report-checks",
+    "report-site-audited-section",
+    "report-site-audited-heading",
+    "report-site-audited-list",
+    "report-site-failed-section",
+    "report-site-failed-heading",
+    "report-site-failed-list",
     "report-preview-section",
     "report-proposed-description",
     "report-before-summary",
@@ -158,8 +184,17 @@ function createHarness(fetchImpl) {
   elements["download-fixed-btn"].disabled = true;
   elements["print-report-btn"].hidden = true;
   elements["print-report-btn"].disabled = true;
+  elements["site-print-report-btn"].hidden = true;
+  elements["site-print-report-btn"].disabled = true;
   elements["print-report"].hidden = true;
   elements["report-redirect-row"].hidden = true;
+  elements["report-limit-row"].hidden = true;
+  elements["report-attempts-row"].hidden = true;
+  elements["report-delay-row"].hidden = true;
+  elements["report-skipped-row"].hidden = true;
+  elements["report-site-coverage"].hidden = true;
+  elements["report-site-audited-section"].hidden = true;
+  elements["report-site-failed-section"].hidden = true;
   elements["report-preview-section"].hidden = true;
   elements["error-banner"].hidden = true;
   elements["preview-error-banner"].hidden = true;
@@ -961,7 +996,14 @@ async function run() {
     assert.equal(elements["results-section"].hidden, true);
     assert.equal(elements["preview-section"].hidden, true);
     assert.equal(elements["print-report-btn"].hidden, true);
-    assert.equal(elements["print-report"].hidden, true);
+    assert.equal(elements["site-print-report-btn"].hidden, false);
+    assert.equal(elements["site-print-report-btn"].disabled, false);
+    assert.equal(elements["print-report"].hidden, false);
+    assert.equal(elements["report-title"].textContent, "Multi-Page SEO Audit Report");
+    assert.equal(elements["report-checks-section"].hidden, true);
+    assert.equal(elements["report-preview-section"].hidden, true);
+    assert.equal(elements["report-site-audited-section"].hidden, false);
+    assert.equal(elements["report-site-failed-section"].hidden, false);
     assert.match(elements["site-result-counts"].textContent, /2 audited/);
     assert.match(elements["site-result-counts"].textContent, /2 skipped/);
     assert.match(elements["site-result-counts"].textContent, /1 failed/);
@@ -977,6 +1019,8 @@ async function run() {
     elements["site-max-pages-input"].value = "5";
     await elements["site-max-pages-input"].dispatch("input");
     assert.equal(elements["site-results-section"].hidden, true);
+    assert.equal(elements["site-print-report-btn"].hidden, true);
+    assert.equal(elements["print-report"].hidden, true);
 
     // Invalid limit fails before fetch.
     elements["site-max-pages-input"].value = "11";
@@ -1039,6 +1083,105 @@ async function run() {
     await pending;
     assert.equal(elements["site-results-section"].hidden, true);
     assert.equal(elements["site-result-pages"].children.length, 0);
+    return;
+  }
+
+  if (scenario === "site_print_report_sanitizes_separates_failures_and_clears") {
+    let fetchCalls = 0;
+    const { elements, getPrintCalls } = createHarness(async () => {
+      fetchCalls += 1;
+      if (fetchCalls === 1) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              source: "site",
+              start_url: "https://user:pass@example.com/start?token=secret#frag",
+              max_pages: 10,
+              attempts: 3,
+              audited: 2,
+              skipped: 2,
+              failed: 1,
+              queued_remaining: 0,
+              crawl_delay: 1.5,
+              robots_status: 200,
+              skipped_reasons: [
+                { reason: "robots_txt", label: "disallowed by robots.txt", count: 1 },
+                { reason: "external_origin", label: "external origin", count: 1 },
+              ],
+              coverage_partial: true,
+              coverage_message: "Partial coverage — limited crawl (max 10 pages); not all linked pages were audited.",
+              pages: [
+                {
+                  url: "https://user:pass@example.com/start?token=secret#top",
+                  status: "audited",
+                  error: null,
+                  checks: THREE_PASSED,
+                },
+                {
+                  url: "https://example.com/broken?session=abc#err",
+                  status: "failed",
+                  error: "Redirect leaves origin: https://user:pass@other.example/path?apikey=xyz#here.",
+                  checks: [],
+                },
+                {
+                  url: "https://example.com/about?ref=1",
+                  status: "audited",
+                  error: null,
+                  checks: TWO_PASSED,
+                },
+              ],
+            };
+          },
+        };
+      }
+      return errorResponse(400, "Could not safely check robots.txt.");
+    });
+
+    await elements["mode-site-btn"].dispatch("click");
+    elements["site-url-input"].value = "https://example.com/start?token=secret";
+    elements["site-max-pages-input"].value = "10";
+    await elements["audit-form"].dispatch("submit");
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(elements["site-print-report-btn"].hidden, false);
+    assert.equal(elements["site-print-report-btn"].disabled, false);
+    assert.equal(elements["print-report"].hidden, false);
+
+    assert.equal(elements["report-source"].textContent, "Website crawl (limited)");
+    assert.equal(elements["report-target-label"].textContent, "Starting URL");
+    assert.equal(elements["report-target"].textContent, "https://example.com/start");
+    assert.equal(elements["report-limit"].textContent, "10 pages");
+    assert.equal(elements["report-attempts"].textContent, "3 of 10");
+    assert.equal(elements["report-delay"].textContent, "1.5s");
+    assert.equal(elements["report-summary"].textContent, "2 audited, 2 skipped, 1 failed");
+    assert.match(elements["report-skipped"].textContent, /1 disallowed by robots.txt/);
+    assert.match(elements["report-site-coverage"].textContent, /partial coverage/i);
+    assert.match(elements["report-scope"].textContent, /not a full-site audit/i);
+
+    assert.equal(elements["report-site-audited-section"].hidden, false);
+    assert.equal(elements["report-site-audited-heading"].textContent, "Audited pages (2)");
+    assert.equal(elements["report-site-audited-list"].children.length, 2);
+    assert.doesNotMatch(elements["report-site-audited-list"].textContent, /token=|user:pass|#top|\?ref=/);
+
+    assert.equal(elements["report-site-failed-section"].hidden, false);
+    assert.equal(elements["report-site-failed-heading"].textContent, "Failed pages (1)");
+    assert.equal(elements["report-site-failed-list"].children.length, 1);
+    assert.match(elements["report-site-failed-list"].textContent, /https:\/\/other\.example\/path\./);
+    assert.doesNotMatch(elements["report-site-failed-list"].textContent, /apikey=|session=|user:pass|#err|#here/);
+
+    // Print triggers window.print() with zero extra network calls.
+    await elements["site-print-report-btn"].dispatch("click");
+    assert.equal(getPrintCalls(), 1);
+    assert.equal(fetchCalls, 1, "printing must not re-fetch");
+
+    // Failed retry clears stale print report and hides button.
+    await elements["audit-form"].dispatch("submit");
+    assert.equal(elements["print-report"].hidden, true);
+    assert.equal(elements["site-print-report-btn"].hidden, true);
+    assert.equal(elements["site-print-report-btn"].disabled, true);
+    assert.equal(elements["report-site-audited-list"].children.length, 0);
+    assert.equal(elements["report-site-failed-list"].children.length, 0);
     return;
   }
 
@@ -1110,6 +1253,9 @@ class TestFrontendAuditFlow(unittest.TestCase):
 
     def test_site_crawl_ignores_late_response_and_prevents_stale_display(self) -> None:
         self._run_scenario("site_crawl_ignores_late_response_and_prevents_stale_display")
+
+    def test_site_print_report_sanitizes_separates_failures_and_clears(self) -> None:
+        self._run_scenario("site_print_report_sanitizes_separates_failures_and_clears")
 
 
 if __name__ == "__main__":

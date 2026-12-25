@@ -26,6 +26,7 @@
   const siteSkippedSummary = document.getElementById("site-skipped-summary");
   const siteCoverageBanner = document.getElementById("site-coverage-banner");
   const siteResultPages = document.getElementById("site-result-pages");
+  const sitePrintReportBtn = document.getElementById("site-print-report-btn");
 
   const resultsSection = document.getElementById("results-section");
   const resultFilename = document.getElementById("result-filename");
@@ -35,14 +36,32 @@
   const printReportBtn = document.getElementById("print-report-btn");
 
   const printReport = document.getElementById("print-report");
+  const reportTitle = document.getElementById("report-title");
+  const reportScope = document.getElementById("report-scope");
   const reportDate = document.getElementById("report-date");
   const reportSource = document.getElementById("report-source");
   const reportTargetLabel = document.getElementById("report-target-label");
   const reportTarget = document.getElementById("report-target");
   const reportRedirectRow = document.getElementById("report-redirect-row");
   const reportRedirects = document.getElementById("report-redirects");
+  const reportLimitRow = document.getElementById("report-limit-row");
+  const reportLimit = document.getElementById("report-limit");
+  const reportAttemptsRow = document.getElementById("report-attempts-row");
+  const reportAttempts = document.getElementById("report-attempts");
+  const reportDelayRow = document.getElementById("report-delay-row");
+  const reportDelay = document.getElementById("report-delay");
   const reportSummary = document.getElementById("report-summary");
+  const reportSkippedRow = document.getElementById("report-skipped-row");
+  const reportSkipped = document.getElementById("report-skipped");
+  const reportSiteCoverage = document.getElementById("report-site-coverage");
+  const reportChecksSection = document.getElementById("report-checks-section");
   const reportChecks = document.getElementById("report-checks");
+  const reportSiteAuditedSection = document.getElementById("report-site-audited-section");
+  const reportSiteAuditedHeading = document.getElementById("report-site-audited-heading");
+  const reportSiteAuditedList = document.getElementById("report-site-audited-list");
+  const reportSiteFailedSection = document.getElementById("report-site-failed-section");
+  const reportSiteFailedHeading = document.getElementById("report-site-failed-heading");
+  const reportSiteFailedList = document.getElementById("report-site-failed-list");
   const reportPreviewSection = document.getElementById("report-preview-section");
   const reportProposedDescription = document.getElementById("report-proposed-description");
   const reportBeforeSummary = document.getElementById("report-before-summary");
@@ -100,6 +119,12 @@
   let approvedDownloadFilename = null;
   let currentReportData = null;
   let currentPreviewReportData = null;
+  let currentSiteReportData = null;
+
+  const SINGLE_REPORT_SCOPE =
+    "Read-only check of Title, Meta description, and H1 in the audited HTML. JavaScript is not executed.";
+  const SITE_REPORT_SCOPE =
+    "Limited same-origin crawl (not a full-site audit). Checks server-returned HTML for Title, Meta description, and H1. JavaScript is not executed.";
 
   function stripControlChars(value) {
     return String(value || "").replace(/[\x00-\x1f\x7f]/g, "");
@@ -123,6 +148,16 @@
     } catch (_err) {
       return cleaned.split(/[?#]/, 1)[0];
     }
+  }
+
+  function sanitizeReportError(rawError) {
+    const cleaned = stripControlChars(rawError).trim();
+    return cleaned.replace(/https?:\/\/[^\s<>'"]+/gi, (match) => {
+      const trailing = match.match(/[.,;:!?)]+$/);
+      const suffix = trailing ? trailing[0] : "";
+      const urlPart = suffix ? match.slice(0, -suffix.length) : match;
+      return `${sanitizeReportUrl(urlPart)}${suffix}`;
+    });
   }
 
   function formatAuditDate(date = new Date()) {
@@ -151,9 +186,185 @@
     }
   }
 
+  function resetPrintMetaRows() {
+    reportRedirectRow.hidden = true;
+    reportRedirects.textContent = "";
+    reportLimitRow.hidden = true;
+    reportLimit.textContent = "";
+    reportAttemptsRow.hidden = true;
+    reportAttempts.textContent = "";
+    reportDelayRow.hidden = true;
+    reportDelay.textContent = "";
+    reportSkippedRow.hidden = true;
+    reportSkipped.textContent = "";
+    reportSiteCoverage.hidden = true;
+    reportSiteCoverage.textContent = "";
+    reportSiteCoverage.className = "print-coverage-note";
+  }
+
+  function renderSitePrintReport() {
+    const data = currentSiteReportData;
+    reportTitle.textContent = "Multi-Page SEO Audit Report";
+    reportScope.textContent = SITE_REPORT_SCOPE;
+    reportDate.textContent = data.date;
+    reportSource.textContent = "Website crawl (limited)";
+    reportTargetLabel.textContent = "Starting URL";
+    reportTarget.textContent = sanitizeReportUrl(data.start_url);
+
+    resetPrintMetaRows();
+    reportLimit.textContent = `${data.max_pages} page${data.max_pages === 1 ? "" : "s"}`;
+    reportLimitRow.hidden = false;
+    reportAttempts.textContent = `${data.attempts} of ${data.max_pages}`;
+    reportAttemptsRow.hidden = false;
+    if (typeof data.crawl_delay === "number" && data.crawl_delay > 0) {
+      reportDelay.textContent = `${data.crawl_delay}s`;
+      reportDelayRow.hidden = false;
+    }
+
+    reportSummary.textContent = `${data.audited} audited, ${data.skipped} skipped, ${data.failed} failed`;
+    if (Array.isArray(data.skipped_reasons) && data.skipped_reasons.length > 0) {
+      const parts = data.skipped_reasons.map(
+        (entry) => `${entry.count} ${stripControlChars(entry.label || entry.reason)}`
+      );
+      reportSkipped.textContent = parts.join(", ");
+      reportSkippedRow.hidden = false;
+    }
+
+    if (data.coverage_message) {
+      reportSiteCoverage.textContent = sanitizeReportError(data.coverage_message);
+      reportSiteCoverage.className = data.coverage_partial
+        ? "print-coverage-note"
+        : "print-coverage-note is-info";
+      reportSiteCoverage.hidden = false;
+    }
+
+    // Hide single-page report sections and fix preview.
+    reportChecksSection.hidden = true;
+    reportChecks.textContent = "";
+    reportPreviewSection.hidden = true;
+    reportProposedDescription.textContent = "";
+    reportBeforeSummary.textContent = "";
+    reportBeforeChecks.textContent = "";
+    reportAfterSummary.textContent = "";
+    reportAfterChecks.textContent = "";
+
+    const auditedPages = data.pages.filter((page) => page.status !== "failed");
+    const failedPages = data.pages.filter((page) => page.status === "failed");
+
+    reportSiteAuditedList.textContent = "";
+    if (auditedPages.length > 0) {
+      reportSiteAuditedHeading.textContent = `Audited pages (${auditedPages.length})`;
+      for (const page of auditedPages) {
+        const card = document.createElement("li");
+        card.className = "print-site-page-card";
+
+        const head = document.createElement("div");
+        head.className = "print-check-head";
+
+        const urlEl = document.createElement("span");
+        urlEl.className = "print-site-page-url print-wrap";
+        urlEl.textContent = sanitizeReportUrl(page.url);
+
+        const badge = document.createElement("span");
+        badge.className = "print-status print-status-pass";
+        badge.textContent = "AUDITED";
+
+        head.append(urlEl, badge);
+        card.append(head);
+
+        if (Array.isArray(page.checks)) {
+          const badgesRow = document.createElement("div");
+          badgesRow.className = "print-site-check-badges";
+          const fixes = [];
+          for (const check of page.checks) {
+            const isPass = check.status === "PASS";
+            const statusEl = document.createElement("span");
+            statusEl.className = isPass
+              ? "print-status print-status-pass"
+              : "print-status print-status-missing";
+            statusEl.textContent = `${stripControlChars(check.label)}: ${stripControlChars(check.status)}`;
+            badgesRow.append(statusEl);
+            if (!isPass && check.fix) {
+              fixes.push(`${stripControlChars(check.label)}: ${stripControlChars(check.fix)}`);
+            }
+          }
+          card.append(badgesRow);
+
+          if (fixes.length > 0) {
+            const fixList = document.createElement("ul");
+            fixList.className = "print-site-fixes";
+            for (const fixText of fixes) {
+              const li = document.createElement("li");
+              li.textContent = fixText;
+              fixList.append(li);
+            }
+            card.append(fixList);
+          }
+        }
+
+        reportSiteAuditedList.append(card);
+      }
+      reportSiteAuditedSection.hidden = false;
+    } else {
+      reportSiteAuditedSection.hidden = true;
+    }
+
+    reportSiteFailedList.textContent = "";
+    if (failedPages.length > 0) {
+      reportSiteFailedHeading.textContent = `Failed pages (${failedPages.length})`;
+      for (const page of failedPages) {
+        const card = document.createElement("li");
+        card.className = "print-site-page-card print-site-failed-card";
+
+        const head = document.createElement("div");
+        head.className = "print-check-head";
+
+        const urlEl = document.createElement("span");
+        urlEl.className = "print-site-page-url print-wrap";
+        urlEl.textContent = sanitizeReportUrl(page.url);
+
+        const badge = document.createElement("span");
+        badge.className = "print-status print-status-missing";
+        badge.textContent = "FAILED";
+
+        head.append(urlEl, badge);
+        card.append(head);
+
+        const reason = document.createElement("p");
+        reason.className = "print-check-fix print-wrap";
+        reason.textContent = `Error: ${sanitizeReportError(page.error || "Request failed.")}`;
+        card.append(reason);
+
+        reportSiteFailedList.append(card);
+      }
+      reportSiteFailedSection.hidden = false;
+    } else {
+      reportSiteFailedSection.hidden = true;
+    }
+
+    printReport.hidden = false;
+    printReportBtn.hidden = true;
+    printReportBtn.disabled = true;
+    sitePrintReportBtn.hidden = false;
+    sitePrintReportBtn.disabled = false;
+  }
+
   function renderPrintReport() {
+    if (currentSiteReportData) {
+      renderSitePrintReport();
+      return;
+    }
+
+    sitePrintReportBtn.hidden = true;
+    sitePrintReportBtn.disabled = true;
+    reportSiteAuditedSection.hidden = true;
+    reportSiteAuditedList.textContent = "";
+    reportSiteFailedSection.hidden = true;
+    reportSiteFailedList.textContent = "";
+
     if (!currentReportData) {
       printReport.hidden = true;
+      resetPrintMetaRows();
       reportChecks.textContent = "";
       reportBeforeChecks.textContent = "";
       reportAfterChecks.textContent = "";
@@ -162,6 +373,11 @@
       printReportBtn.disabled = true;
       return;
     }
+
+    reportTitle.textContent = "SEO Audit Report";
+    reportScope.textContent = SINGLE_REPORT_SCOPE;
+    reportChecksSection.hidden = false;
+    resetPrintMetaRows();
 
     reportDate.textContent = currentReportData.date;
     const isUrl = currentReportData.source === "url";
@@ -175,9 +391,6 @@
       reportRedirects.textContent =
         `${currentReportData.redirects} redirect${currentReportData.redirects === 1 ? "" : "s"} followed`;
       reportRedirectRow.hidden = false;
-    } else {
-      reportRedirects.textContent = "";
-      reportRedirectRow.hidden = true;
     }
 
     const originalSummary = `${currentReportData.passed} passed, ${currentReportData.missing} missing`;
@@ -240,6 +453,7 @@
   function clearReportState() {
     currentReportData = null;
     currentPreviewReportData = null;
+    currentSiteReportData = null;
     renderPrintReport();
   }
 
@@ -816,10 +1030,38 @@
       siteResultPages.append(item);
     }
 
-    // Keep single-page results, fix preview, download, and PDF controls hidden in crawl mode.
+    // Keep single-page results, fix preview, and download controls hidden in crawl mode.
     resultsSection.hidden = true;
     previewSection.hidden = true;
-    clearReportState();
+    currentReportData = null;
+    currentPreviewReportData = null;
+    currentSiteReportData = {
+      date: formatAuditDate(),
+      start_url: payload.start_url || "",
+      max_pages: payload.max_pages,
+      attempts: payload.attempts,
+      audited: payload.audited,
+      skipped: payload.skipped,
+      failed: payload.failed,
+      crawl_delay: typeof payload.crawl_delay === "number" ? payload.crawl_delay : 0,
+      skipped_reasons: Array.isArray(payload.skipped_reasons) ? payload.skipped_reasons : [],
+      coverage_partial: Boolean(payload.coverage_partial),
+      coverage_message: payload.coverage_message || "",
+      pages: payload.pages.map((page) => ({
+        url: page.url || "",
+        status: page.status,
+        error: page.error || null,
+        checks: Array.isArray(page.checks)
+          ? page.checks.map((check) => ({
+              code: check.code,
+              label: check.label,
+              status: check.status,
+              fix: check.fix || null,
+            }))
+          : [],
+      })),
+    };
+    renderPrintReport();
     siteResultsSection.hidden = false;
   }
 
@@ -1091,6 +1333,16 @@
 
   printReportBtn.addEventListener("click", () => {
     if (!currentReportData) {
+      return;
+    }
+    renderPrintReport();
+    if (typeof window !== "undefined" && typeof window.print === "function") {
+      window.print();
+    }
+  });
+
+  sitePrintReportBtn.addEventListener("click", () => {
+    if (!currentSiteReportData) {
       return;
     }
     renderPrintReport();
