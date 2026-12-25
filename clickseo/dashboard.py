@@ -37,18 +37,51 @@ SECURITY_HEADERS = {
 
 ALLOWED_FETCH_SITES = {"same-origin", "none"}
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-class _HeadStartFinder(HTMLParser):
+class _HeadDescriptionInspector(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
+        self._in_head = False
+        self.head_count = 0
         self.head_start: tuple[int, int] | None = None
         self.head_tag_text: str | None = None
+        self.head_is_self_closing = False
+        self.description_tags: list[tuple[tuple[int, int], str, bool]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "head" and self.head_start is None:
-            self.head_start = self.getpos()
-            self.head_tag_text = self.get_starttag_text()
+        if tag == "head":
+            self.head_count += 1
+            self._in_head = True
+            if self.head_start is None:
+                self.head_start = self.getpos()
+                self.head_tag_text = self.get_starttag_text()
+                self.head_is_self_closing = False
+        elif tag == "meta" and self._in_head:
+            attr_map: dict[str, str | None] = {}
+            for key, value in attrs:
+                attr_map.setdefault(key.lower(), value)
+            name = attr_map.get("name")
+            if name is not None and name.lower() == "description":
+                content = attr_map.get("content")
+                has_content = content is not None and bool(content.strip())
+                raw_text = self.get_starttag_text() or ""
+                self.description_tags.append((self.getpos(), raw_text, has_content))
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "head":
+            self.head_count += 1
+            if self.head_start is None:
+                self.head_start = self.getpos()
+                self.head_tag_text = self.get_starttag_text()
+                self.head_is_self_closing = True
+            return
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "head":
+            self._in_head = False
 
 
 def sanitize_filename(raw_name: str | None) -> str:
@@ -57,6 +90,21 @@ def sanitize_filename(raw_name: str | None) -> str:
     decoded = _CONTROL_CHARS_RE.sub("", unquote(raw_name)).strip()
     basename = decoded.replace("\\", "/").split("/")[-1].strip()
     return basename or "uploaded.html"
+
+
+def build_fixed_filename(raw_name: str | None) -> str:
+    base = sanitize_filename(raw_name)
+    lower = base.lower()
+    if lower.endswith(".html"):
+        stem = base[:-5]
+    elif lower.endswith(".htm"):
+        stem = base[:-4]
+    else:
+        stem = base
+    safe_stem = _UNSAFE_FILENAME_RE.sub("-", stem).strip(".-_")
+    if not safe_stem:
+        safe_stem = "page"
+    return f"{safe_stem}-fixed.html"
 
 
 def build_report(filename: str, html: str) -> dict[str, object]:
@@ -99,25 +147,103 @@ def build_meta_description_tag(description: str) -> str:
     return f'<meta name="description" content="{escaped}">'
 
 
-def inject_meta_description(html: str, description: str) -> tuple[str, str]:
+def _pos_to_offset(lines: list[str], pos: tuple[int, int]) -> int:
+    lineno, col = pos
+    return sum(len(line) for line in lines[: lineno - 1]) + col
+
+
+def prepare_meta_description_preview(
+    html: str,
+    description: str,
+) -> tuple[str, str, bool, str | None]:
+    """Build a preview meta tag and apply it in memory without duplicating tags.
+
+    Returns (preview_html, meta_tag, can_apply_safely, unsafe_reason).
+    """
     meta_tag = build_meta_description_tag(description)
-    finder = _HeadStartFinder()
-    finder.feed(html)
-    finder.close()
+    inspector = _HeadDescriptionInspector()
+    inspector.feed(html)
+    inspector.close()
 
-    if finder.head_start is None or finder.head_tag_text is None:
-        return f"<head>\n  {meta_tag}\n</head>\n{html}", meta_tag
+    if inspector.head_count > 1:
+        return (
+            html,
+            meta_tag,
+            False,
+            "Multiple <head> sections were found; fix cannot be applied safely for download.",
+        )
 
-    lineno, col = finder.head_start
+    if len(inspector.description_tags) > 1:
+        return (
+            html,
+            meta_tag,
+            False,
+            "Multiple meta description tags were found in <head>; download is unavailable to avoid duplicates.",
+        )
+
+    if len(inspector.description_tags) == 1:
+        pos, raw_text, has_content = inspector.description_tags[0]
+        if has_content:
+            return (
+                html,
+                meta_tag,
+                False,
+                "A non-empty meta description already exists in <head>; download is unavailable to avoid duplicates.",
+            )
+        if not description.strip():
+            return (
+                html,
+                meta_tag,
+                False,
+                "Enter a non-empty meta description before downloading.",
+            )
+        if not raw_text:
+            return (
+                html,
+                meta_tag,
+                False,
+                "The existing meta description tag could not be replaced safely.",
+            )
+        lines = html.splitlines(keepends=True)
+        start_offset = _pos_to_offset(lines, pos)
+        end_offset = start_offset + len(raw_text)
+        updated_html = f"{html[:start_offset]}{meta_tag}{html[end_offset:]}"
+        return updated_html, meta_tag, True, None
+
+    newline = "\r\n" if "\r\n" in html else "\n"
+    if inspector.head_start is None or inspector.head_tag_text is None:
+        fallback_html = f"<head>{newline}  {meta_tag}{newline}</head>{newline}{html}"
+        return (
+            fallback_html,
+            meta_tag,
+            False,
+            "No <head> element was found; the meta description could not be inserted safely for download.",
+        )
+
     lines = html.splitlines(keepends=True)
-    start_offset = sum(len(line) for line in lines[: lineno - 1]) + col
-    end_offset = start_offset + len(finder.head_tag_text)
+    start_offset = _pos_to_offset(lines, inspector.head_start)
+    end_offset = start_offset + len(inspector.head_tag_text)
 
-    if finder.head_tag_text.rstrip().endswith("/>"):
-        replacement = f"<head>\n  {meta_tag}\n</head>"
-        return f"{html[:start_offset]}{replacement}{html[end_offset:]}", meta_tag
+    if inspector.head_is_self_closing or inspector.head_tag_text.rstrip().endswith("/>"):
+        replacement = f"<head>{newline}  {meta_tag}{newline}</head>"
+        updated_html = f"{html[:start_offset]}{replacement}{html[end_offset:]}"
+    else:
+        updated_html = f"{html[:end_offset]}{newline}  {meta_tag}{html[end_offset:]}"
 
-    return f"{html[:end_offset]}\n  {meta_tag}{html[end_offset:]}", meta_tag
+    if not description.strip():
+        return (
+            updated_html,
+            meta_tag,
+            False,
+            "Enter a non-empty meta description before downloading.",
+        )
+
+    return updated_html, meta_tag, True, None
+
+
+def inject_meta_description(html: str, description: str) -> tuple[str, str]:
+    updated_html, meta_tag, _safe, _reason = prepare_meta_description_preview(html, description)
+    return updated_html, meta_tag
 
 
 class _PayloadError(Exception):
@@ -382,16 +508,61 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
 
         raw_filename = data.get("filename")
+        raw_source = data.get("source")
+        if raw_source is None:
+            source = "file"
+        elif raw_source in {"file", "url"}:
+            source = raw_source
+        else:
+            raise _PayloadError(HTTPStatus.BAD_REQUEST, "Invalid preview source.")
+
         filename = sanitize_filename(raw_filename if isinstance(raw_filename, str) else None)
-        preview_html, meta_tag = inject_meta_description(raw_html, description)
-        report = build_report(filename, preview_html)
-        self._send_json(
-            HTTPStatus.OK,
-            {
-                "meta_tag": meta_tag,
-                "report": report,
-            },
+        preview_html, meta_tag, can_apply_safely, unsafe_reason = prepare_meta_description_preview(
+            raw_html,
+            description,
         )
+        report = build_report(filename, preview_html)
+        checks = report["checks"]
+        description_passes = isinstance(checks, list) and any(
+            isinstance(item, dict)
+            and item.get("code") == "missing_description"
+            and item.get("status") == "PASS"
+            for item in checks
+        )
+
+        # Double-check the resulting HTML never has duplicate meta description tags.
+        post_inspector = _HeadDescriptionInspector()
+        post_inspector.feed(preview_html)
+        post_inspector.close()
+        single_description_tag = len(post_inspector.description_tags) == 1
+
+        response_data: dict[str, object] = {
+            "meta_tag": meta_tag,
+            "report": report,
+            "downloadable": False,
+            "download_reason": None,
+        }
+
+        if source != "file":
+            response_data["download_reason"] = (
+                "Website URL mode is preview-only. Download is available only for uploaded HTML files."
+            )
+        elif not can_apply_safely:
+            response_data["download_reason"] = unsafe_reason
+        elif not description_passes:
+            response_data["download_reason"] = (
+                "The preview still reports a missing meta description; download is unavailable."
+            )
+        elif not single_description_tag:
+            response_data["download_reason"] = (
+                "Download is unavailable because the preview would not contain exactly one meta description tag."
+            )
+        else:
+            response_data["downloadable"] = True
+            response_data["download_filename"] = build_fixed_filename(raw_filename if isinstance(raw_filename, str) else None)
+            response_data["fixed_html"] = preview_html
+
+        self._send_json(HTTPStatus.OK, response_data)
 
     def log_message(self, format: str, *args: object) -> None:
         # Keep stdout/stderr clean during normal use and tests.

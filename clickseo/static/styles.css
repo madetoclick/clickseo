@@ -334,6 +334,54 @@ body {
   border: 1px solid var(--border-preview);
 }
 
+.alert-warn {
+  color: #fde68a;
+  background-color: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.download-section {
+  margin-top: 1.15rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border-preview);
+}
+
+.download-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.65rem;
+}
+
+.download-controls .alert {
+  width: 100%;
+  margin-top: 0;
+}
+
+.approval-label {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.approval-label input[type="checkbox"] {
+  margin-top: 0.22rem;
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--brand-red);
+  cursor: pointer;
+}
+
+.approval-note {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
 .result-meta {
   margin: 0.2rem 0 0;
   font-size: 0.8rem;

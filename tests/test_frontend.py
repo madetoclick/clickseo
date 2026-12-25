@@ -18,13 +18,18 @@ function makeElement(id) {
     id,
     hidden: false,
     disabled: false,
+    checked: false,
     value: "",
     textContent: "",
     className: "",
     tabIndex: 0,
+    href: "",
+    download: "",
     files: [],
     children: [],
     focused: false,
+    clicked: false,
+    removed: false,
     addEventListener(type, fn) {
       listeners.set(type, fn);
     },
@@ -36,6 +41,15 @@ function makeElement(id) {
     },
     focus() {
       this.focused = true;
+    },
+    click() {
+      this.clicked = true;
+    },
+    remove() {
+      this.removed = true;
+    },
+    appendChild(node) {
+      this.children.push(node);
     },
     async dispatch(type, event = { preventDefault() {} }) {
       const fn = listeners.get(type);
@@ -82,7 +96,16 @@ function createHarness(fetchImpl) {
     "preview-counts",
     "preview-meta-tag",
     "preview-checks",
+    "download-section",
+    "download-unavailable-note",
+    "download-controls",
+    "download-remaining-issues",
+    "approval-checkbox",
+    "download-fixed-btn",
   ];
+  const createdLinks = [];
+  const createdBlobs = [];
+  const revokedUrls = [];
   const elements = Object.fromEntries(ids.map((id) => [id, makeElement(id)]));
   elements["file-panel"].hidden = false;
   elements["url-panel"].hidden = true;
@@ -92,29 +115,57 @@ function createHarness(fetchImpl) {
   elements["preview-unavailable-note"].hidden = true;
   elements["preview-form"].hidden = false;
   elements["preview-output"].hidden = true;
+  elements["download-section"].hidden = true;
+  elements["download-unavailable-note"].hidden = true;
+  elements["download-controls"].hidden = true;
+  elements["download-remaining-issues"].hidden = true;
+  elements["download-fixed-btn"].disabled = true;
   elements["error-banner"].hidden = true;
   elements["preview-error-banner"].hidden = true;
 
   const context = {
     document: {
+      body: makeElement("body"),
       getElementById(id) {
         return elements[id];
       },
       createElement(tag) {
-        return makeElement(tag);
+        const el = makeElement(tag);
+        if (tag === "a") {
+          createdLinks.push(el);
+        }
+        return el;
       },
     },
     fetch: fetchImpl,
     AbortController,
     TextDecoder,
+    TextEncoder,
+    Blob: class FakeBlob {
+      constructor(parts, opts) {
+        this.parts = parts;
+        this.type = opts && opts.type;
+        createdBlobs.push(this);
+      }
+    },
+    URL: {
+      createObjectURL() {
+        return "blob:clickseo-test";
+      },
+      revokeObjectURL(url) {
+        revokedUrls.push(url);
+      },
+    },
     encodeURIComponent,
     DOMException,
     Uint8Array,
-    setTimeout,
+    setTimeout(fn) {
+      fn();
+    },
   };
   vm.createContext(context);
   vm.runInContext(appCode, context);
-  return { elements };
+  return { elements, createdLinks, createdBlobs, revokedUrls };
 }
 
 function makeFile(name, text, arrayBufferImpl) {
@@ -450,6 +501,11 @@ async function run() {
     assert.equal(JSON.parse(calls[1].body).html, fetchedHtml);
     assert.equal(elements["preview-output"].hidden, false);
     assert.match(elements["preview-counts"].textContent, /3 passed/);
+    assert.equal(elements["download-section"].hidden, false);
+    assert.equal(elements["download-controls"].hidden, true);
+    assert.equal(elements["download-unavailable-note"].hidden, false);
+    assert.match(elements["download-unavailable-note"].textContent, /preview-only/i);
+    assert.equal(elements["download-fixed-btn"].disabled, true);
 
     // Editing URL input clears old results, preview, and cached HTML immediately.
     elements["url-input"].value = "https://example.com/other";
@@ -541,6 +597,134 @@ async function run() {
     return;
   }
 
+  if (scenario === "approval_gated_download_exact_content_and_remaining_issues") {
+    const exactFixedHtml =
+      '<!doctype html><html><head>\n  <meta name="description" content="Fixed summary">\n  <title>T</title>\n</head><body><p>No H1</p></body></html>';
+    const twoPassedMissingH1 = [
+      { code: "missing_title", label: "Title", status: "PASS", fix: null },
+      { code: "missing_description", label: "Meta description", status: "PASS", fix: null },
+      { code: "missing_h1", label: "H1", status: "MISSING", fix: "Add H1." },
+    ];
+    const { elements, createdLinks, createdBlobs, revokedUrls } = createHarness(async (url) => {
+      if (url === "/api/audit") {
+        return reportResponse("demo.html", 1, 2, [
+          { code: "missing_title", label: "Title", status: "PASS", fix: null },
+          { code: "missing_description", label: "Meta description", status: "MISSING", fix: "Add desc." },
+          { code: "missing_h1", label: "H1", status: "MISSING", fix: "Add H1." },
+        ]);
+      }
+      if (url === "/api/preview-fix") {
+        return {
+          ok: true,
+          async json() {
+            return {
+              meta_tag: '<meta name="description" content="Fixed summary">',
+              report: { filename: "demo.html", passed: 2, missing: 1, total: 3, checks: twoPassedMissingH1 },
+              downloadable: true,
+              download_filename: "demo-fixed.html",
+              fixed_html: exactFixedHtml,
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    elements["html-file"].value = "demo.html";
+    elements["html-file"].files = [makeFile("demo.html", "<html><head><title>T</title></head><body><p>No H1</p></body></html>")];
+    await elements["audit-form"].dispatch("submit");
+
+    elements["description-input"].value = "Fixed summary";
+    await elements["description-input"].dispatch("input");
+    await elements["preview-form"].dispatch("submit");
+
+    assert.equal(elements["download-section"].hidden, false);
+    assert.equal(elements["download-controls"].hidden, false);
+    assert.equal(elements["approval-checkbox"].checked, false);
+    assert.equal(elements["download-fixed-btn"].disabled, true);
+    assert.equal(elements["download-remaining-issues"].hidden, false);
+    assert.match(elements["download-remaining-issues"].textContent, /H1/);
+
+    // Cannot download before self-confirmation.
+    await elements["download-fixed-btn"].dispatch("click");
+    assert.equal(createdLinks.length, 0);
+
+    // Check confirmation -> button enables and downloads exact fixed_html bytes.
+    elements["approval-checkbox"].checked = true;
+    await elements["approval-checkbox"].dispatch("change");
+    assert.equal(elements["download-fixed-btn"].disabled, false);
+
+    await elements["download-fixed-btn"].dispatch("click");
+    assert.equal(createdLinks.length, 1);
+    assert.equal(createdLinks[0].download, "demo-fixed.html");
+    assert.equal(createdLinks[0].clicked, true);
+    assert.equal(createdLinks[0].removed, true);
+    assert.equal(revokedUrls.length, 1);
+    const downloaded = new TextDecoder("utf-8", { fatal: true }).decode(createdBlobs[0].parts[0]);
+    assert.equal(downloaded, exactFixedHtml);
+
+    // Editing description clears approval and invalidates download immediately.
+    elements["description-input"].value = "Changed summary";
+    await elements["description-input"].dispatch("input");
+    assert.equal(elements["approval-checkbox"].checked, false);
+    assert.equal(elements["download-fixed-btn"].disabled, true);
+    assert.equal(elements["download-section"].hidden, true);
+    await elements["download-fixed-btn"].dispatch("click");
+    assert.equal(createdLinks.length, 1, "no download allowed after invalidation");
+    return;
+  }
+
+  if (scenario === "stale_preview_cannot_restore_approved_download") {
+    const resolvers = [];
+    const signals = [];
+    const { elements, createdLinks } = createHarness((url, opts) => {
+      if (url === "/api/audit") {
+        return reportResponse("demo.html", 2, 1, TWO_PASSED);
+      }
+      if (url === "/api/preview-fix") {
+        signals.push(opts.signal);
+        return new Promise((resolve) => resolvers.push(resolve));
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    elements["html-file"].value = "demo.html";
+    elements["html-file"].files = [makeFile("demo.html", "<html><head><title>T</title></head><body><h1>H</h1></body></html>")];
+    await elements["audit-form"].dispatch("submit");
+
+    // Start preview 1 (will succeed late).
+    elements["description-input"].value = "First";
+    await elements["description-input"].dispatch("input");
+    const first = elements["preview-form"].dispatch("submit");
+
+    // Edit description -> aborts/invalidates preview 1.
+    elements["description-input"].value = "Second";
+    await elements["description-input"].dispatch("input");
+    assert.equal(signals[0].aborted, true);
+
+    // Resolve stale preview 1 -> must NOT show download controls or enable download.
+    resolvers[0]({
+      ok: true,
+      async json() {
+        return {
+          meta_tag: '<meta name="description" content="First">',
+          report: { filename: "demo.html", passed: 3, missing: 0, total: 3, checks: THREE_PASSED },
+          downloadable: true,
+          download_filename: "demo-fixed.html",
+          fixed_html: "<html>stale</html>",
+        };
+      },
+    });
+    await first;
+
+    assert.equal(elements["preview-output"].hidden, true);
+    assert.equal(elements["download-section"].hidden, true);
+    assert.equal(elements["download-fixed-btn"].disabled, true);
+    await elements["download-fixed-btn"].dispatch("click");
+    assert.equal(createdLinks.length, 0);
+    return;
+  }
+
   throw new Error(`Unknown scenario: ${scenario}`);
 }
 
@@ -591,6 +775,12 @@ class TestFrontendAuditFlow(unittest.TestCase):
 
     def test_mode_switch_clears_state_and_ignores_stale_url_response(self) -> None:
         self._run_scenario("mode_switch_clears_state_and_ignores_stale_url_response")
+
+    def test_approval_gated_download_exact_content_and_remaining_issues(self) -> None:
+        self._run_scenario("approval_gated_download_exact_content_and_remaining_issues")
+
+    def test_stale_preview_cannot_restore_approved_download(self) -> None:
+        self._run_scenario("stale_preview_cannot_restore_approved_download")
 
 
 if __name__ == "__main__":
