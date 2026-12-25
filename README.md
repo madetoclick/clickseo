@@ -2,9 +2,9 @@
 
 **An open-source project by Made to Click.**
 
-ClickSEO is a local-first toolkit for auditing local HTML files or a single public HTTP(S) page for basic technical SEO elements. It currently provides a command-line tool and a local web dashboard sharing one audit function (`clickseo.audit.audit_html`).
+ClickSEO is a local-first toolkit for auditing local HTML files or a single public HTTP(S) page for basic technical SEO elements. It provides a command-line tool and a local web dashboard sharing `clickseo.audit.audit_html` and `clickseo.fetch.fetch_html`.
 
-> **Project status:** Early development. Local UTF-8 HTML auditing (CLI and dashboard) and single-page public URL auditing (CLI only) for title, meta description, and H1 are implemented. Full-site crawling, automatic fixes, and production releases are not yet available.
+> **Project status:** Early development. Local UTF-8 HTML auditing and single-page public HTTP(S) URL auditing (CLI and dashboard) for title, meta description, and H1 are implemented. Full-site crawling, automatic fixes, and production releases are not yet available.
 
 ## Requirements
 
@@ -25,7 +25,7 @@ No package installs are needed for runtime.
 
 ## What it checks
 
-The CLI accepts a local UTF-8 HTML file or a single public HTTP(S) URL via `--url`. The local dashboard accepts **local UTF-8 HTML files only**. Both run three read-only checks on server-returned or file-provided HTML **without executing JavaScript**:
+Both the CLI and the local dashboard accept either a **local UTF-8 HTML file** or a **single public HTTP(S) URL**. Both run three read-only checks on file-provided or server-returned HTML **without executing JavaScript**:
 
 1. **Title** (`missing_title`): non-empty `<title>` inside `<head>`.
 2. **Meta description** (`missing_description`): `<meta>` inside `<head>` with `name="description"` (case-insensitive) and non-empty `content`.
@@ -52,7 +52,7 @@ Summary: 2 passed, 1 missing
 
 Missing files, directories, permission errors, and invalid UTF-8 files print an error to `stderr` and exit with code `1`.
 
-### Single-page URL audit (CLI only)
+### Single-page URL audit
 
 Audit one public HTTP(S) page with `--url` (do not pass both a file path and `--url`):
 
@@ -79,12 +79,13 @@ Start the dashboard server:
 .venv/bin/python -m clickseo.dashboard
 ```
 
-Open `http://127.0.0.1:8765` in your browser. The server binds only to `127.0.0.1:8765`.
+Open `http://127.0.0.1:8765` in your browser. The server binds only to `127.0.0.1:8765`, requires the expected local `Host` header, rejects cross-origin requests, and does not enable CORS.
 
-- **Input limit:** 2 MiB per file (empty files, invalid UTF-8, and files over 2 MiB are rejected with clear errors).
-- **Read-only inspection:** Selected HTML is sent as raw bytes to `POST /api/audit` and inspected as text only—never executed, rendered, or saved. Server-side file paths are not accepted.
-- **Meta description preview:** When a meta description is missing, you can enter a proposed description and click **Preview fix**. The dashboard displays the escaped `<meta name="description" content="...">` tag and re-audits a temporary in-memory copy separately from the original audit. It never modifies or saves the original file.
-- **Changed files on disk:** If a selected file changes on disk and cannot be read, the dashboard clears the previous result and prompts you to choose the file again before rerunning the audit.
+- **Two audit modes:** Use the **HTML file** / **Website URL** toggle (defaults to **HTML file**). Switching modes, editing the URL, selecting a new file, or starting a new audit clears the previous report, preview, and cached HTML and cancels any pending request.
+- **HTML file mode:** Accepts local UTF-8 HTML files up to 2 MiB sent as raw bytes to `POST /api/audit`. Server-side file paths are not accepted. If a selected file changes on disk and cannot be read, the dashboard clears the previous result and prompts you to choose the file again before rerunning the audit.
+- **Website URL mode:** Sends a bounded JSON body (`{"url": "..."}`, up to 8 KiB) to `POST /api/audit-url`, reusing `clickseo.fetch.fetch_html()` and `audit_html()` with the same URL, public-destination, redirect (including blocking HTTPS-to-HTTP downgrades), 2 MiB response, UTF-8, and best-effort 10-second timeout limits listed above. Browser cookies and credentials are not forwarded. The dashboard checks one page's server-returned HTML without executing JavaScript and displays the final URL after any allowed redirects.
+- **Read-only inspection:** HTML is inspected as text only—never executed, rendered, or saved to disk.
+- **Meta description preview:** When a meta description is missing, you can enter a proposed description and click **Preview fix**. The dashboard displays the escaped `<meta name="description" content="...">` tag and re-audits a temporary in-memory copy separately from the original audit. For URL audits, the preview reuses the exact HTML returned by the successful audit without fetching the URL again (if that HTML is unavailable, the dashboard explains why while keeping the audit results visible). Original files and websites are never modified or saved.
 - **Port 8765 already in use:** Check whether the dashboard is already running at `http://127.0.0.1:8765` (or another local process is using port `8765`) before starting another server.
 
 ## Tests
@@ -107,8 +108,8 @@ Run the full test suite:
 ## Roadmap
 
 - [x] Title, meta description, and H1 checks for local UTF-8 HTML files
-- [x] Local web dashboard (local files) and command-line interface sharing one audit engine
-- [x] Single-page public URL audit in the CLI (`--url`)
+- [x] Local web dashboard and command-line interface sharing one audit engine
+- [x] Single-page public URL audit in both the CLI (`--url`) and the dashboard
 - [x] Automated tests and initial usage documentation
 - [ ] Multi-page site crawling and page discovery
 - [ ] Canonical and indexability checks
