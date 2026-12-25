@@ -25,6 +25,9 @@
 
   let lastAuditedHtml = null;
   let lastAuditedFilename = null;
+  let previewRequestId = 0;
+  let previewAbortController = null;
+  let isPreviewLoading = false;
 
   function showError(target, message) {
     target.textContent = message;
@@ -34,6 +37,34 @@
   function clearError(target) {
     target.textContent = "";
     target.hidden = true;
+  }
+
+  function hasDescriptionText() {
+    return descriptionInput.value.trim().length > 0;
+  }
+
+  function updatePreviewButtonState() {
+    previewFixBtn.disabled =
+      isPreviewLoading ||
+      lastAuditedHtml === null ||
+      lastAuditedFilename === null ||
+      !hasDescriptionText();
+  }
+
+  function clearPreviewOutput() {
+    previewRequestId += 1;
+    if (previewAbortController) {
+      previewAbortController.abort();
+      previewAbortController = null;
+    }
+    isPreviewLoading = false;
+    previewOutput.hidden = true;
+    previewMetaTag.textContent = "";
+    previewCounts.textContent = "";
+    previewChecks.textContent = "";
+    clearError(previewErrorBanner);
+    previewFixBtn.textContent = "Preview fix";
+    updatePreviewButtonState();
   }
 
   function renderCounts(container, report) {
@@ -89,6 +120,7 @@
 
   fileInput.addEventListener("change", () => {
     clearError(errorBanner);
+    clearPreviewOutput();
     const file = fileInput.files && fileInput.files[0];
     if (!file) {
       selectedFileLabel.textContent = "No file selected";
@@ -98,14 +130,14 @@
   });
 
   descriptionInput.addEventListener("input", () => {
-    clearError(previewErrorBanner);
+    clearPreviewOutput();
     updateCharCount();
   });
 
   auditForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     clearError(errorBanner);
-    clearError(previewErrorBanner);
+    clearPreviewOutput();
 
     const file = fileInput.files && fileInput.files[0];
     if (!file) {
@@ -141,9 +173,9 @@
       if (!response.ok) {
         resultsSection.hidden = true;
         previewSection.hidden = true;
-        previewOutput.hidden = true;
         lastAuditedHtml = null;
         lastAuditedFilename = null;
+        clearPreviewOutput();
         showError(errorBanner, payload.error || "Audit failed. Please check the file and try again.");
         return;
       }
@@ -162,9 +194,9 @@
         (check) => check.code === "missing_description" && check.status === "MISSING"
       );
       previewSection.hidden = !missingDescription;
-      previewOutput.hidden = true;
       descriptionInput.value = "";
       updateCharCount();
+      clearPreviewOutput();
     } catch (_err) {
       showError(errorBanner, "Could not reach the local ClickSEO server.");
     } finally {
@@ -182,7 +214,19 @@
       return;
     }
 
-    previewFixBtn.disabled = true;
+    if (!hasDescriptionText()) {
+      clearPreviewOutput();
+      return;
+    }
+
+    const requestId = ++previewRequestId;
+    if (previewAbortController) {
+      previewAbortController.abort();
+    }
+    const controller = new AbortController();
+    previewAbortController = controller;
+    isPreviewLoading = true;
+    updatePreviewButtonState();
     previewFixBtn.textContent = "Previewing…";
 
     try {
@@ -194,9 +238,13 @@
           html: lastAuditedHtml,
           description: descriptionInput.value,
         }),
+        signal: controller.signal,
       });
 
       const payload = await response.json().catch(() => ({}));
+      if (requestId !== previewRequestId) {
+        return;
+      }
       if (!response.ok) {
         previewOutput.hidden = true;
         showError(previewErrorBanner, payload.error || "Preview failed.");
@@ -207,13 +255,21 @@
       renderCounts(previewCounts, payload.report);
       renderChecks(previewChecks, payload.report.checks);
       previewOutput.hidden = false;
-    } catch (_err) {
+    } catch (err) {
+      if (requestId !== previewRequestId || (err && err.name === "AbortError")) {
+        return;
+      }
       showError(previewErrorBanner, "Could not reach the local ClickSEO server.");
     } finally {
-      previewFixBtn.disabled = false;
-      previewFixBtn.textContent = "Preview fix";
+      if (requestId === previewRequestId) {
+        isPreviewLoading = false;
+        previewAbortController = null;
+        previewFixBtn.textContent = "Preview fix";
+        updatePreviewButtonState();
+      }
     }
   });
 
   updateCharCount();
+  updatePreviewButtonState();
 })();

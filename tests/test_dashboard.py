@@ -81,14 +81,21 @@ class TestDashboardServer(unittest.TestCase):
         self.assertIn("by Made to Click", html)
         self.assertIn("Content-Security-Policy".lower(), headers)
         self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+        self.assertIn('id="preview-fix-btn" class="btn btn-secondary" type="submit" disabled', html)
 
         status, _, css_body = self._request("GET", "/static/styles.css")
+        css = css_body.decode("utf-8").lower()
         self.assertEqual(status, 200)
-        self.assertIn("#ff4549", css_body.decode("utf-8").lower())
+        self.assertIn("#ff4549", css)
+        self.assertIn("white-space: pre-wrap;", css)
+        self.assertIn("overflow-wrap: anywhere;", css)
 
         status, _, js_body = self._request("GET", "/static/app.js")
+        js = js_body.decode("utf-8")
         self.assertEqual(status, 200)
-        self.assertIn("/api/audit", js_body.decode("utf-8"))
+        self.assertIn("/api/audit", js)
+        self.assertIn("previewRequestId", js)
+        self.assertIn("AbortController", js)
 
         status, _, _ = self._request("GET", "/unknown")
         self.assertEqual(status, 404)
