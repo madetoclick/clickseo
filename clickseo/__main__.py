@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 from clickseo.audit import audit_html
+from clickseo.fetch import FetchError, fetch_html
 
 CHECKS = (
     (
@@ -28,13 +29,47 @@ def _read_html(path_arg: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _print_report(target: str, html: str) -> None:
+    issues = set(audit_html(html))
+    print(f"ClickSEO Audit: {target}")
+    passed = 0
+    missing = 0
+    for code, label, fix in CHECKS:
+        if code in issues:
+            print(f"[MISSING] {label}")
+            print(f"  Fix: {fix}")
+            missing += 1
+        else:
+            print(f"[PASS] {label}")
+            passed += 1
+    print(f"Summary: {passed} passed, {missing} missing")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m clickseo",
-        description="Audit a local UTF-8 HTML file for basic SEO elements.",
+        description="Audit a local UTF-8 HTML file or a single public HTTP(S) page for basic SEO elements.",
     )
-    parser.add_argument("path", help="Path to a local UTF-8 HTML file")
+    parser.add_argument("path", nargs="?", help="Path to a local UTF-8 HTML file")
+    parser.add_argument(
+        "--url",
+        help="Public HTTP(S) URL to fetch and audit (single page only)",
+    )
     args = parser.parse_args(argv)
+
+    if args.url is not None and args.path is not None:
+        parser.error("Provide either a local file path or --url, not both.")
+    if args.url is None and args.path is None:
+        parser.error("Provide a local file path or --url.")
+
+    if args.url is not None:
+        try:
+            result = fetch_html(args.url)
+        except FetchError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        _print_report(result.final_url, result.html)
+        return 0
 
     try:
         html = _read_html(args.path)
@@ -54,19 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: cannot read file: {args.path} ({exc})", file=sys.stderr)
         return 1
 
-    issues = set(audit_html(html))
-    print(f"ClickSEO Audit: {args.path}")
-    passed = 0
-    missing = 0
-    for code, label, fix in CHECKS:
-        if code in issues:
-            print(f"[MISSING] {label}")
-            print(f"  Fix: {fix}")
-            missing += 1
-        else:
-            print(f"[PASS] {label}")
-            passed += 1
-    print(f"Summary: {passed} passed, {missing} missing")
+    _print_report(args.path, html)
     return 0
 
 

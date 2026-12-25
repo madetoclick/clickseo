@@ -2,9 +2,9 @@
 
 **An open-source project by Made to Click.**
 
-ClickSEO is a local-first toolkit for auditing local HTML files for basic technical SEO elements. It currently provides a command-line tool and a local web dashboard sharing one audit function (`clickseo.audit.audit_html`).
+ClickSEO is a local-first toolkit for auditing local HTML files or a single public HTTP(S) page for basic technical SEO elements. It currently provides a command-line tool and a local web dashboard sharing one audit function (`clickseo.audit.audit_html`).
 
-> **Project status:** Early development. Local UTF-8 HTML auditing for title, meta description, and H1 is implemented. No live website scanning, automatic fixes, or production release are available yet.
+> **Project status:** Early development. Local UTF-8 HTML auditing (CLI and dashboard) and single-page public URL auditing (CLI only) for title, meta description, and H1 are implemented. Full-site crawling, automatic fixes, and production releases are not yet available.
 
 ## Requirements
 
@@ -25,7 +25,7 @@ No package installs are needed for runtime.
 
 ## What it checks
 
-Both the CLI and the dashboard accept **local UTF-8 HTML files only** and run three read-only checks:
+The CLI accepts a local UTF-8 HTML file or a single public HTTP(S) URL via `--url`. The local dashboard accepts **local UTF-8 HTML files only**. Both run three read-only checks on server-returned or file-provided HTML **without executing JavaScript**:
 
 1. **Title** (`missing_title`): non-empty `<title>` inside `<head>`.
 2. **Meta description** (`missing_description`): `<meta>` inside `<head>` with `name="description"` (case-insensitive) and non-empty `content`.
@@ -51,6 +51,25 @@ Summary: 2 passed, 1 missing
 ```
 
 Missing files, directories, permission errors, and invalid UTF-8 files print an error to `stderr` and exit with code `1`.
+
+### Single-page URL audit (CLI only)
+
+Audit one public HTTP(S) page with `--url` (do not pass both a file path and `--url`):
+
+```bash
+.venv/bin/python -m clickseo --url https://example.com/
+```
+
+The CLI uses the same report format as local file audits and prints the final URL after any allowed redirects. It fetches the single page with `GET`, checks the server-returned HTML without executing JavaScript, does not crawl links or submit forms, and never modifies the site.
+
+URL audit limits and safety checks:
+
+- **Schemes & credentials:** HTTP and HTTPS only; URLs with credentials (`user:pass@` or `@` in the host section) are rejected.
+- **Public destinations only:** `localhost` and non-public IP addresses (private, loopback, link-local, multicast, reserved, unspecified, and IPv4-mapped non-public IPv6 addresses) are rejected. The host is rejected if any resolved address is non-public, and connections are pinned to the validated resolved IP address (with TLS hostname verification still using the original hostname).
+- **Redirects:** Maximum 5 redirects. Each redirect target is re-validated before connecting. HTTP-to-HTTPS and HTTPS-to-HTTPS redirects are allowed; **HTTPS-to-HTTP redirects are blocked** before opening a new connection.
+- **Response limits:** 2 MiB maximum response size, `Accept-Encoding: identity` only (compressed responses such as `gzip`, `br`, or `deflate` are rejected), `text/html` or `application/xhtml+xml` content types only, and strict UTF-8 decoding (non-UTF-8 charsets or bytes are rejected).
+- **Timeout:** A 10-second timeout is applied as a **best-effort** limit across socket connection, redirects, and reads—not a hard wall-clock limit, because DNS resolution (`socket.getaddrinfo`) can exceed it.
+- **Errors:** Unsupported URLs, non-public destinations, HTTP errors, invalid content/encoding/UTF-8, oversized responses, TLS errors, and timeouts print an error to `stderr` and exit with code `1`.
 
 ## Local dashboard
 
@@ -81,16 +100,17 @@ Run the full test suite:
 ## Design principles
 
 - Local-first, with no mandatory paid AI API.
-- Read-only audits; previewed fixes never change files automatically.
-- No live website scanning or external services.
+- Read-only audits; previewed fixes never change files or websites automatically.
+- No link crawling, form submission, or JavaScript execution.
 - Explain findings clearly; never promise search rankings.
 
 ## Roadmap
 
 - [x] Title, meta description, and H1 checks for local UTF-8 HTML files
-- [x] Local web dashboard and command-line interface sharing one audit engine
+- [x] Local web dashboard (local files) and command-line interface sharing one audit engine
+- [x] Single-page public URL audit in the CLI (`--url`)
 - [x] Automated tests and initial usage documentation
-- [ ] Website URL audit and page discovery
+- [ ] Multi-page site crawling and page discovery
 - [ ] Canonical and indexability checks
 - [ ] Broken link detection
 - [ ] Sitemap and robots.txt generation
