@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 from clickseo.audit import audit_html
+from clickseo.crawl import DEFAULT_MAX_PAGES, MAX_PAGES_LIMIT, MIN_PAGES, SiteAuditResult, crawl_site
 from clickseo.fetch import FetchError, fetch_html
 
 CHECKS = (
@@ -22,6 +23,15 @@ CHECKS = (
         "Add a non-empty <h1>...</h1> inside <body>.",
     ),
 )
+
+SKIP_REASON_LABELS = {
+    "external_origin": "external origin",
+    "non_http_or_invalid": "non-HTTP(S) or invalid link",
+    "non_html_file": "non-HTML file",
+    "robots_txt": "disallowed by robots.txt",
+    "queue_limit": "queue limit reached",
+    "duplicate_redirect": "duplicate redirect target",
+}
 
 
 def _read_html(path_arg: str) -> str:
@@ -45,22 +55,110 @@ def _print_report(target: str, html: str) -> None:
     print(f"Summary: {passed} passed, {missing} missing")
 
 
+def _print_site_report(result: SiteAuditResult) -> None:
+    print(
+        f"ClickSEO Site Audit: {result.start_url} "
+        f"(limited single-origin crawl, max {result.max_pages} pages)"
+    )
+    if result.crawl_delay > 0:
+        print(f"Crawl delay respected: {result.crawl_delay:g}s")
+    print("Note: Checks server-returned HTML only; JavaScript is not executed.")
+    print()
+
+    for page in result.pages:
+        if page.status == "failed":
+            print(f"[FAILED] {page.url}")
+            print(f"  Error: {page.error}")
+            continue
+        issues = set(page.issues)
+        statuses = " | ".join(
+            f"{label}: {'MISSING' if code in issues else 'PASS'}"
+            for code, label, _fix in CHECKS
+        )
+        print(f"[AUDITED] {page.url}")
+        print(f"  {statuses}")
+
+    print()
+    print(
+        f"Totals: {result.audited_count} audited, {result.skipped_count} skipped, "
+        f"{result.failed_count} failed ({result.attempts}/{result.max_pages} page attempts)"
+    )
+
+    if result.skipped:
+        counts: dict[str, int] = {}
+        for item in result.skipped:
+            counts[item.reason] = counts.get(item.reason, 0) + 1
+        parts = [
+            f"{count} {SKIP_REASON_LABELS.get(reason, reason)}"
+            for reason, count in counts.items()
+        ]
+        print(f"Skipped breakdown: {', '.join(parts)}")
+
+    if result.queued_remaining > 0:
+        print(
+            f"Coverage: Partial — stopped at the {result.max_pages}-page limit "
+            f"with {result.queued_remaining} queued page(s) not visited."
+        )
+    elif result.failed_count > 0 or result.skipped_count > 0:
+        print(
+            f"Coverage: Partial — limited crawl (max {result.max_pages} pages); "
+            f"not all linked pages were audited."
+        )
+    else:
+        print(
+            f"Coverage: Limited crawl checked {result.audited_count} discovered "
+            f"same-origin HTML page(s) (max {result.max_pages}); this is not a complete website audit."
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m clickseo",
-        description="Audit a local UTF-8 HTML file or a single public HTTP(S) page for basic SEO elements.",
+        description=(
+            "Audit a local UTF-8 HTML file, a single public HTTP(S) page, "
+            "or a limited same-origin set of pages for basic SEO elements."
+        ),
     )
     parser.add_argument("path", nargs="?", help="Path to a local UTF-8 HTML file")
     parser.add_argument(
         "--url",
         help="Public HTTP(S) URL to fetch and audit (single page only)",
     )
+    parser.add_argument(
+        "--site",
+        help="Public HTTP(S) start URL for a limited breadth-first same-origin audit",
+    )
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=None,
+        help=(
+            f"Maximum pages to attempt with --site, including the start page "
+            f"({MIN_PAGES}-{MAX_PAGES_LIMIT}, default {DEFAULT_MAX_PAGES})"
+        ),
+    )
     args = parser.parse_args(argv)
 
-    if args.url is not None and args.path is not None:
-        parser.error("Provide either a local file path or --url, not both.")
-    if args.url is None and args.path is None:
-        parser.error("Provide a local file path or --url.")
+    modes = sum(value is not None for value in (args.path, args.url, args.site))
+    if modes > 1:
+        parser.error("Provide only one of a local file path, --url, or --site.")
+    if modes == 0:
+        parser.error("Provide a local file path, --url, or --site.")
+
+    if args.max_pages is not None and args.site is None:
+        parser.error("--max-pages can only be used with --site.")
+
+    if args.site is not None:
+        max_pages = DEFAULT_MAX_PAGES if args.max_pages is None else args.max_pages
+        if max_pages < MIN_PAGES or max_pages > MAX_PAGES_LIMIT:
+            parser.error(f"--max-pages must be between {MIN_PAGES} and {MAX_PAGES_LIMIT}.")
+        try:
+            site_result = crawl_site(args.site, max_pages=max_pages)
+        except FetchError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        _print_site_report(site_result)
+        return 0 if site_result.audited_count > 0 else 1
 
     if args.url is not None:
         try:

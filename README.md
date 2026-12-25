@@ -4,7 +4,7 @@
 
 ClickSEO is a local-first toolkit for auditing local HTML files or a single public HTTP(S) page for basic technical SEO elements. It provides a command-line tool and a local web dashboard sharing `clickseo.audit.audit_html` and `clickseo.fetch.fetch_html`.
 
-> **Project status:** Early development. Local UTF-8 HTML auditing and single-page public HTTP(S) URL auditing (CLI and dashboard) for title, meta description, and H1 are implemented. Full-site crawling, automatic fixes, and production releases are not yet available.
+> **Project status:** Early development. Local UTF-8 HTML auditing (CLI and dashboard), single-page public HTTP(S) URL auditing (CLI and dashboard), and a limited CLI multi-page site audit (`--site`, 1–10 pages) are implemented for title, meta description, and H1. Production releases and automatic fixes are not yet available.
 
 ## Requirements
 
@@ -71,6 +71,21 @@ URL audit limits and safety checks:
 - **Timeout:** A 10-second timeout is applied as a **best-effort** limit across socket connection, redirects, and reads—not a hard wall-clock limit, because DNS resolution (`socket.getaddrinfo`) can exceed it.
 - **Errors:** Unsupported URLs, non-public destinations, HTTP errors, invalid content/encoding/UTF-8, oversized responses, TLS errors, and timeouts print an error to `stderr` and exit with code `1`.
 
+### Multi-page site audit (CLI only, limited crawl)
+
+Run a bounded, breadth-first, same-origin audit of up to 10 pages (default `10`, valid range `1`–`10`, including the start page):
+
+```bash
+.venv/bin/python -m clickseo --site https://example.com/ --max-pages 10
+```
+
+- Follows HTML `<a href>` links breadth-first, one page at a time, on the **same origin only** (same scheme, hostname, and port). Relative links are resolved, fragments are removed, and duplicate URLs are skipped.
+- Skips external links, non-HTTP(S) links, and obvious non-HTML file extensions (such as `.pdf`, images, CSS, JS, archives, and feeds).
+- Counts failed page attempts toward `--max-pages` and bounds the pending queue (100 URLs).
+- Fetches and enforces `robots.txt` using the same pinned-socket public-IP, TLS, redirect, and timeout protections. Both `Crawl-delay` (including decimal values) and `Request-rate` directives are parsed and enforced for applicable `User-agent` rules (with specific `ClickSEO` groups taking precedence over `*`, comments stripped, and unrelated user agents ignored). When both directives apply, the stricter minimum interval is enforced across `robots.txt`, page fetches, and allowed redirect hops. Only `404`/`410` are treated as no `robots.txt` rules; if `robots.txt` cannot be checked safely, contains a malformed/invalid pacing directive (such as `Request-rate: abc`, `-1/5`, `0/5`, `1/0`, or negative/non-numeric `Crawl-delay`), or requests a delay/interval over the 10s safety cap, the audit stops before fetching any HTML page.
+- Rejects out-of-origin redirects and redirects to `robots.txt`-disallowed paths before opening a connection to the destination.
+- Checks server-returned HTML only (JavaScript is not executed). Shows Title, Meta description, and H1 results per page plus totals for audited, skipped, and failed pages, and reports partial coverage honestly rather than calling a limited crawl a complete website audit.
+
 ## Local dashboard
 
 Start the dashboard server:
@@ -112,8 +127,9 @@ Run the full test suite:
 - [x] Title, meta description, and H1 checks for local UTF-8 HTML files
 - [x] Local web dashboard and command-line interface sharing one audit engine
 - [x] Single-page public URL audit in both the CLI (`--url`) and the dashboard
+- [x] Limited multi-page same-origin site audit in the CLI (`--site`, 1–10 pages)
 - [x] Automated tests and initial usage documentation
-- [ ] Multi-page site crawling and page discovery
+- [ ] Broader site crawling and page discovery (beyond the 10-page CLI limit)
 - [ ] Canonical and indexability checks
 - [ ] Broken link detection
 - [ ] Sitemap and robots.txt generation

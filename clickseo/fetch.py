@@ -2,21 +2,28 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import math
+import re
 import socket
 import ssl
 import time
 from dataclasses import dataclass
 from email.message import Message
-from urllib.parse import urljoin, urlsplit
+from typing import Callable
+from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.robotparser import RobotFileParser
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_ROBOTS_BYTES = 512 * 1024  # 512 KiB
 MAX_REDIRECTS = 5
 DEFAULT_TIMEOUT = 10.0
 READ_CHUNK_SIZE = 65536
+BOT_NAME = "ClickSEO"
 USER_AGENT = "ClickSEO/0.1 (single-page audit)"
 
 ALLOWED_SCHEMES = {"http", "https"}
 ALLOWED_CONTENT_TYPES = {"text/html", "application/xhtml+xml"}
+ALLOWED_ROBOTS_CONTENT_TYPES = {"", "text/plain", "text/x-robots", "application/octet-stream"}
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
 
@@ -38,6 +45,149 @@ class FetchResult:
     final_url: str
     html: str
     redirects: int
+
+
+@dataclass(frozen=True)
+class RobotsResult:
+    robots_url: str
+    status: int
+    parser: RobotFileParser | None
+    crawl_delay: float | None
+    request_rate_delay: float | None = None
+
+
+_CRAWL_DELAY_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_REQUEST_RATE_RE = re.compile(r"^(\d+)\s*/\s*(\d+)$")
+
+
+def _agent_matches(agent: str, bot_name: str) -> bool:
+    normalized = agent.strip().lower()
+    bot_lower = bot_name.strip().lower()
+    return bool(normalized) and normalized != "*" and normalized in bot_lower
+
+
+def validate_robots_pacing_directives(
+    robots_text: str,
+    bot_name: str = BOT_NAME,
+) -> tuple[float | None, float | None]:
+    """Validate and extract (crawl_delay, request_rate_delay) for applicable rules.
+
+    Strips `#` comments, ignores unrelated User-agent groups, gives specific
+    matching groups precedence over `*`, and raises FetchError on malformed
+    Crawl-delay or Request-rate directives rather than treating them as absent.
+    """
+    current_agents: list[str] = []
+    saw_rule = False
+    has_specific_group = False
+    specific_directives: list[tuple[str, str]] = []
+    wildcard_directives: list[tuple[str, str]] = []
+
+    for raw_line in robots_text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        raw_field, raw_value = line.split(":", 1)
+        field = raw_field.strip().lower()
+        value = raw_value.strip()
+
+        if field == "user-agent":
+            if saw_rule:
+                current_agents = []
+                saw_rule = False
+            agent = value.strip()
+            current_agents.append(agent)
+            if _agent_matches(agent, bot_name):
+                has_specific_group = True
+            continue
+
+        if not current_agents:
+            continue
+        saw_rule = True
+
+        if field not in {"crawl-delay", "request-rate"}:
+            continue
+
+        if any(_agent_matches(agent, bot_name) for agent in current_agents):
+            specific_directives.append((field, value))
+        elif any(agent.strip() == "*" for agent in current_agents):
+            wildcard_directives.append((field, value))
+
+    applicable = specific_directives if has_specific_group else wildcard_directives
+    crawl_delay: float | None = None
+    rate_delay: float | None = None
+
+    for field, value in applicable:
+        if field == "crawl-delay":
+            if not _CRAWL_DELAY_RE.fullmatch(value):
+                raise FetchError(
+                    f"Could not safely check robots.txt: invalid Crawl-delay value ({value!r})."
+                )
+            parsed = float(value)
+            if not math.isfinite(parsed) or parsed < 0:
+                raise FetchError(
+                    f"Could not safely check robots.txt: invalid Crawl-delay value ({value!r})."
+                )
+            crawl_delay = parsed if crawl_delay is None else max(crawl_delay, parsed)
+        elif field == "request-rate":
+            match = _REQUEST_RATE_RE.fullmatch(value)
+            if match is None:
+                raise FetchError(
+                    f"Could not safely check robots.txt: invalid Request-rate value ({value!r})."
+                )
+            requests = int(match.group(1))
+            seconds = int(match.group(2))
+            if requests <= 0 or seconds <= 0:
+                raise FetchError(
+                    f"Could not safely check robots.txt: invalid Request-rate value ({value!r})."
+                )
+            interval = float(seconds) / float(requests)
+            if not math.isfinite(interval) or interval < 0:
+                raise FetchError(
+                    f"Could not safely check robots.txt: invalid Request-rate value ({value!r})."
+                )
+            rate_delay = interval if rate_delay is None else max(rate_delay, interval)
+
+    return crawl_delay, rate_delay
+
+
+def parse_robots_delays(parser: RobotFileParser, bot_name: str = BOT_NAME) -> tuple[float | None, float | None]:
+    """Extract (crawl_delay, request_rate_delay) from a parsed RobotFileParser.
+
+    Raises FetchError when a matching directive contains an invalid value
+    (such as Request-rate: 0/5 or 1/0).
+    """
+    crawl_delay: float | None = None
+    raw_delay = parser.crawl_delay(bot_name)
+    if raw_delay is not None:
+        crawl_delay = float(raw_delay)
+        if not math.isfinite(crawl_delay) or crawl_delay < 0:
+            raise FetchError("Could not safely check robots.txt: invalid Crawl-delay value.")
+
+    rate_delay: float | None = None
+    rate = parser.request_rate(bot_name)
+    if rate is not None:
+        if rate.requests <= 0 or rate.seconds <= 0:
+            raise FetchError("Could not safely check robots.txt: invalid Request-rate value.")
+        rate_delay = float(rate.seconds) / float(rate.requests)
+        if not math.isfinite(rate_delay) or rate_delay < 0:
+            raise FetchError("Could not safely check robots.txt: invalid Request-rate value.")
+
+    return crawl_delay, rate_delay
+
+
+def url_origin(target: ValidatedURL) -> tuple[str, str, int]:
+    """Return normalized (scheme, hostname, port) origin tuple."""
+    return (target.scheme, target.hostname.lower().rstrip("."), target.port)
+
+
+def canonicalize_url(raw_url: str) -> str:
+    """Validate and return a normalized HTTP(S) URL without fragment or default port."""
+    target = validate_url(raw_url)
+    host = target.hostname.lower().rstrip(".")
+    host_display = f"[{host}]" if ":" in host else host
+    default_port = 443 if target.scheme == "https" else 80
+    netloc = host_display if target.port == default_port else f"{host_display}:{target.port}"
+    return urlunsplit((target.scheme, netloc, target.target.split("?", 1)[0], target.target.split("?", 1)[1] if "?" in target.target else "", ""))
 
 
 def is_public_ip(address: str) -> bool:
@@ -277,6 +427,7 @@ def fetch_html(
     max_bytes: int = MAX_RESPONSE_BYTES,
     max_redirects: int = MAX_REDIRECTS,
     timeout: float = DEFAULT_TIMEOUT,
+    redirect_validator: Callable[[ValidatedURL], None] | None = None,
 ) -> FetchResult:
     """Fetch a single public UTF-8 HTML page safely using stdlib http.client."""
     deadline = time.monotonic() + timeout
@@ -312,6 +463,10 @@ def fetch_html(
                 next_target = validate_url(next_url)
                 if target.scheme == "https" and next_target.scheme == "http":
                     raise FetchError("HTTPS-to-HTTP redirect downgrade is not allowed.")
+                if redirect_validator is not None:
+                    pace_start = time.monotonic()
+                    redirect_validator(next_target)
+                    deadline += max(0.0, time.monotonic() - pace_start)
                 current_url = next_target.url
                 continue
 
@@ -348,5 +503,125 @@ def fetch_html(
             raise FetchError(f"Invalid HTTP response: {exc}.") from exc
         except OSError as exc:
             raise FetchError(f"Request failed: {exc}.") from exc
+        finally:
+            conn.close()
+
+
+def fetch_robots_txt(
+    origin_url: str,
+    *,
+    max_bytes: int = MAX_ROBOTS_BYTES,
+    max_redirects: int = MAX_REDIRECTS,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> RobotsResult:
+    """Safely fetch and parse robots.txt for the supplied public origin.
+
+    Raises FetchError when access rules cannot be verified safely (e.g. 5xx,
+    401/403/429, cross-origin redirect, TLS error, timeout, or invalid text).
+    Only 404/410 are treated as "no robots.txt rules present".
+    """
+    start_target = validate_url(origin_url)
+    expected_origin = url_origin(start_target)
+    robots_url = urljoin(canonicalize_url(start_target.url), "/robots.txt")
+
+    deadline = time.monotonic() + timeout
+    ssl_context = ssl.create_default_context()
+    current_url = robots_url
+    redirects = 0
+
+    while True:
+        target = validate_url(current_url)
+        if url_origin(target) != expected_origin:
+            raise FetchError("Could not safely check robots.txt: redirect leaves the site origin.")
+
+        addresses = _resolve_public_addresses(target.hostname, target.port)
+        conn = _open_pinned_connection(target, addresses, deadline, ssl_context)
+        try:
+            headers = {
+                "User-Agent": USER_AGENT,
+                "Accept": "text/plain, */*;q=0.5",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            }
+            conn.request("GET", target.target, headers=headers)
+            remaining = _remaining_timeout(deadline)
+            if conn.sock is not None:
+                conn.sock.settimeout(remaining)
+            response = conn.getresponse()
+
+            if response.status in REDIRECT_STATUSES:
+                location = response.getheader("Location")
+                if not location:
+                    raise FetchError("Could not safely check robots.txt: redirect missing Location header.")
+                redirects += 1
+                if redirects > max_redirects:
+                    raise FetchError(f"Could not safely check robots.txt: too many redirects (limit: {max_redirects}).")
+                next_url = urljoin(target.url, location.strip())
+                next_target = validate_url(next_url)
+                if target.scheme == "https" and next_target.scheme == "http":
+                    raise FetchError("Could not safely check robots.txt: HTTPS-to-HTTP redirect downgrade is not allowed.")
+                if url_origin(next_target) != expected_origin:
+                    raise FetchError("Could not safely check robots.txt: redirect leaves the site origin.")
+                current_url = next_target.url
+                continue
+
+            if response.status in {404, 410}:
+                return RobotsResult(
+                    robots_url=target.url,
+                    status=response.status,
+                    parser=None,
+                    crawl_delay=None,
+                )
+
+            if not (200 <= response.status < 300):
+                reason = f" {response.reason}" if response.reason else ""
+                raise FetchError(
+                    f"Could not safely check robots.txt (HTTP {response.status}{reason})."
+                )
+
+            encoding = (response.getheader("Content-Encoding") or "").strip().lower()
+            if encoding and encoding != "identity":
+                raise FetchError(f"Could not safely check robots.txt: unsupported content encoding ({encoding}).")
+
+            media_type, charset = _parse_content_type(response.getheader("Content-Type"))
+            if media_type not in ALLOWED_ROBOTS_CONTENT_TYPES:
+                raise FetchError(
+                    f"Could not safely check robots.txt: unexpected content type ({media_type})."
+                )
+
+            if charset is not None and charset.lower() not in {"utf-8", "utf8", "us-ascii", "ascii"}:
+                raise FetchError(f"Could not safely check robots.txt: unsupported charset ({charset}).")
+
+            body = _read_limited_body(response, conn, max_bytes, deadline)
+            try:
+                text = body.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise FetchError("Could not safely check robots.txt: response is not valid UTF-8.") from exc
+
+            raw_crawl_delay, raw_rate_delay = validate_robots_pacing_directives(text, BOT_NAME)
+
+            parser = RobotFileParser()
+            parser.parse(text.splitlines())
+
+            parsed_crawl_delay, parsed_rate_delay = parse_robots_delays(parser, BOT_NAME)
+            crawl_delays = [d for d in (raw_crawl_delay, parsed_crawl_delay) if d is not None]
+            rate_delays = [d for d in (raw_rate_delay, parsed_rate_delay) if d is not None]
+            return RobotsResult(
+                robots_url=target.url,
+                status=response.status,
+                parser=parser,
+                crawl_delay=max(crawl_delays) if crawl_delays else None,
+                request_rate_delay=max(rate_delays) if rate_delays else None,
+            )
+        except FetchError:
+            raise
+        except TimeoutError as exc:
+            raise FetchError("Could not safely check robots.txt: request timed out.") from exc
+        except ssl.SSLError as exc:
+            raise FetchError(f"Could not safely check robots.txt: TLS verification failed ({exc}).") from exc
+        except http.client.HTTPException as exc:
+            raise FetchError(f"Could not safely check robots.txt: invalid HTTP response ({exc}).") from exc
+        except OSError as exc:
+            raise FetchError(f"Could not safely check robots.txt: {exc}.") from exc
         finally:
             conn.close()
