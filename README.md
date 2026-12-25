@@ -2,26 +2,51 @@
 
 **An open-source project by Made to Click.**
 
-ClickSEO is a local-first toolkit for auditing local HTML files or a single public HTTP(S) page for basic technical SEO elements. It provides a command-line tool and a local web dashboard sharing `clickseo.audit.audit_html` and `clickseo.fetch.fetch_html`.
+ClickSEO is a local-first toolkit for auditing local UTF-8 HTML files, a single public HTTP(S) page, or a limited same-origin set of linked pages (`1–10` attempts) for basic technical SEO elements. It provides a command-line tool and a local web dashboard sharing `clickseo.audit`, `clickseo.fetch`, and `clickseo.crawl`.
 
-> **Project status:** Early development. Local UTF-8 HTML auditing, single-page public HTTP(S) URL auditing, and limited multi-page same-origin site audits (`1–10` pages) are implemented in both the CLI and the local dashboard for title, meta description, H1, canonical URL, and indexability signals. Production releases and automatic fixes are not yet available.
+> **Project status:** Early development. Local UTF-8 HTML auditing, single-page public HTTP(S) URL auditing, limited multi-page same-origin site audits (`1–10` page attempts), broken internal link reporting (`HTTP 404`/`410` only), and printable A4 reports are implemented in both the CLI and the local dashboard for title, meta description, H1, canonical URL, and indexability signals. Production releases and automatic fixes are not yet available.
 
 ## Requirements
 
 - **Runtime:** Python (standard library only; no third-party packages required) and a web browser for the local dashboard.
-- **Tests:** Python (`unittest`) and Node.js (`node` available on `PATH`) for the frontend regression tests in `tests/test_frontend.py` (no npm packages required). If `node` is not installed or not on `PATH`, those 6 tests fail with `FileNotFoundError` rather than being skipped.
+- **Tests:** Python (`unittest`) and Node.js (`node` available on `PATH`) for the 19 frontend regression tests in `tests/test_frontend.py` (no npm packages required). If `node` is missing from `PATH`, those 19 tests fail with `FileNotFoundError` rather than being skipped.
 
-Examples below use `.venv/bin/python`; minimum Python and Node.js versions are not yet specified.
+### Substantiated versions & platforms
 
-## Quick start
+- **Locally verified:** macOS (`Darwin arm64`) with **Python `3.15.2`** and **Node.js `v26.13.1`**.
+- **Configured in CI (`.github/workflows/ci.yml`):** `ubuntu-latest` with Python `3.12` and Node.js `22` (not yet run on GitHub).
+- Minimum supported Python/Node.js versions and other platforms (such as Windows or local Linux setups) have not been verified yet.
 
-On macOS/Linux, from the cloned repository root, create the virtual environment before running the commands below with `.venv/bin/python`:
+## Fresh-clone setup
+
+From a fresh clone, enter the repository root and create a virtual environment (no package installs are needed):
 
 ```bash
+cd clickseo
 python3 -m venv .venv
 ```
 
-No package installs are needed for runtime.
+Commands below use `.venv/bin/python` (macOS/Linux virtual environment layout).
+
+- **Run the CLI demo:**
+
+  ```bash
+  .venv/bin/python -m clickseo examples/demo.html
+  ```
+
+- **Start the local dashboard:**
+
+  ```bash
+  .venv/bin/python -m clickseo.dashboard
+  ```
+
+  Then open `http://127.0.0.1:8765` in your browser.
+
+- **Run the full offline test suite:**
+
+  ```bash
+  .venv/bin/python -m unittest discover -s tests -v
+  ```
 
 ## What it checks
 
@@ -117,19 +142,25 @@ Open `http://127.0.0.1:8765` in your browser. The server binds only to `127.0.0.
 
 ## Tests
 
-Run the full test suite:
+Run the full offline test suite:
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-`tests/test_frontend.py` runs `node` directly using Node's built-in `assert`, `fs`, and `vm` modules. If `node` is missing from `PATH`, those tests fail with `FileNotFoundError`.
+`tests/test_frontend.py` runs `node` directly using Node's built-in `assert`, `fs`, and `vm` modules (19 tests). If `node` is missing from `PATH`, those tests fail with `FileNotFoundError` rather than skipping.
+
+## Continuous integration & release checklist
+
+GitHub Actions (`.github/workflows/ci.yml`) is configured to run on pull requests targeting `main` and pushes to `main` with read-only repository permissions (`contents: read`), verifying both `python --version` and `node --version` before running the full offline `unittest` suite.
+
+See [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) before cutting the first public release.
 
 ## Design principles
 
 - Local-first, with no mandatory paid AI API.
 - Read-only audits; previewed fixes never change files or websites automatically.
-- No link crawling, form submission, or JavaScript execution.
+- Single-page audits do not crawl links; site audits are capped at `1–10` same-origin page attempts, with no unbounded crawling, form submission, or JavaScript execution.
 - Explain findings clearly; never promise search rankings.
 
 ## Roadmap
