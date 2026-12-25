@@ -243,6 +243,19 @@ def serialize_site_audit(result: SiteAuditResult) -> dict[str, object]:
         "skipped_reasons": skipped_reasons,
         "coverage_partial": coverage_partial,
         "coverage_message": coverage_message,
+        "broken_links_count": len(result.broken_links),
+        "link_tracking_truncated": result.link_tracking_truncated,
+        "broken_links": [
+            {
+                "url": item.url,
+                "status_code": item.status_code,
+                "final_url": item.final_url,
+                "source_pages": list(item.source_pages),
+                "source_count": item.source_count,
+                "sources_truncated": item.sources_truncated,
+            }
+            for item in result.broken_links
+        ],
         "pages": pages_data,
     }
 

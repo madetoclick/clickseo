@@ -25,6 +25,11 @@
   const siteResultCounts = document.getElementById("site-result-counts");
   const siteSkippedSummary = document.getElementById("site-skipped-summary");
   const siteCoverageBanner = document.getElementById("site-coverage-banner");
+  const siteBrokenLinksSection = document.getElementById("site-broken-links-section");
+  const siteBrokenLinksCount = document.getElementById("site-broken-links-count");
+  const siteBrokenLinksEmpty = document.getElementById("site-broken-links-empty");
+  const siteBrokenLinksNote = document.getElementById("site-broken-links-note");
+  const siteBrokenLinksList = document.getElementById("site-broken-links-list");
   const siteResultPages = document.getElementById("site-result-pages");
   const sitePrintReportBtn = document.getElementById("site-print-report-btn");
 
@@ -56,6 +61,11 @@
   const reportSiteCoverage = document.getElementById("report-site-coverage");
   const reportChecksSection = document.getElementById("report-checks-section");
   const reportChecks = document.getElementById("report-checks");
+  const reportSiteBrokenSection = document.getElementById("report-site-broken-section");
+  const reportSiteBrokenHeading = document.getElementById("report-site-broken-heading");
+  const reportSiteBrokenEmpty = document.getElementById("report-site-broken-empty");
+  const reportSiteBrokenNote = document.getElementById("report-site-broken-note");
+  const reportSiteBrokenList = document.getElementById("report-site-broken-list");
   const reportSiteAuditedSection = document.getElementById("report-site-audited-section");
   const reportSiteAuditedHeading = document.getElementById("report-site-audited-heading");
   const reportSiteAuditedList = document.getElementById("report-site-audited-list");
@@ -224,6 +234,30 @@
     reportSiteCoverage.className = "print-coverage-note";
   }
 
+  const NO_BROKEN_LINKS_MESSAGE =
+    "No broken internal links detected in checked pages.";
+  const LINK_TRACKING_TRUNCATED_MESSAGE =
+    "Link source tracking reached its safety limit; some targets or source pages may be omitted.";
+
+  function formatBrokenTargetLabel(broken) {
+    const shownUrl = sanitizeReportUrl(broken.url || "");
+    if (broken.final_url) {
+      return `${shownUrl} → ${sanitizeReportUrl(broken.final_url)}`;
+    }
+    return shownUrl;
+  }
+
+  function formatBrokenSourcesText(broken) {
+    const sources = Array.isArray(broken.source_pages)
+      ? broken.source_pages.map((source) => sanitizeReportUrl(source))
+      : [];
+    const total = typeof broken.source_count === "number" ? broken.source_count : sources.length;
+    if (broken.sources_truncated) {
+      return `Linked from (${total}; showing first ${sources.length}): ${sources.join(", ")}`;
+    }
+    return `Linked from (${total}): ${sources.join(", ")}`;
+  }
+
   function renderSitePrintReport() {
     const data = currentSiteReportData;
     reportTitle.textContent = "Multi-Page SEO Audit Report";
@@ -272,6 +306,52 @@
 
     const auditedPages = data.pages.filter((page) => page.status !== "failed");
     const failedPages = data.pages.filter((page) => page.status === "failed");
+    const brokenLinks = Array.isArray(data.broken_links) ? data.broken_links : [];
+
+    reportSiteBrokenList.textContent = "";
+    reportSiteBrokenEmpty.textContent = "";
+    reportSiteBrokenEmpty.hidden = true;
+    reportSiteBrokenNote.textContent = "";
+    reportSiteBrokenNote.hidden = true;
+    if (brokenLinks.length > 0) {
+      const targetWord = brokenLinks.length === 1 ? "target" : "targets";
+      reportSiteBrokenHeading.textContent =
+        `Broken internal links (${brokenLinks.length} distinct ${targetWord})`;
+      for (const broken of brokenLinks) {
+        const card = document.createElement("li");
+        card.className = "print-site-page-card print-site-failed-card";
+
+        const head = document.createElement("div");
+        head.className = "print-check-head";
+
+        const urlEl = document.createElement("span");
+        urlEl.className = "print-site-page-url print-wrap";
+        urlEl.textContent = formatBrokenTargetLabel(broken);
+
+        const badge = document.createElement("span");
+        badge.className = "print-status print-status-missing";
+        badge.textContent = `HTTP ${broken.status_code}`;
+
+        head.append(urlEl, badge);
+        card.append(head);
+
+        const sources = document.createElement("p");
+        sources.className = "print-broken-sources print-wrap";
+        sources.textContent = formatBrokenSourcesText(broken);
+        card.append(sources);
+
+        reportSiteBrokenList.append(card);
+      }
+    } else {
+      reportSiteBrokenHeading.textContent = "Broken internal links (0 distinct targets)";
+      reportSiteBrokenEmpty.textContent = NO_BROKEN_LINKS_MESSAGE;
+      reportSiteBrokenEmpty.hidden = false;
+    }
+    if (data.link_tracking_truncated) {
+      reportSiteBrokenNote.textContent = LINK_TRACKING_TRUNCATED_MESSAGE;
+      reportSiteBrokenNote.hidden = false;
+    }
+    reportSiteBrokenSection.hidden = false;
 
     reportSiteAuditedList.textContent = "";
     if (auditedPages.length > 0) {
@@ -390,6 +470,12 @@
 
     sitePrintReportBtn.hidden = true;
     sitePrintReportBtn.disabled = true;
+    reportSiteBrokenSection.hidden = true;
+    reportSiteBrokenList.textContent = "";
+    reportSiteBrokenEmpty.textContent = "";
+    reportSiteBrokenEmpty.hidden = true;
+    reportSiteBrokenNote.textContent = "";
+    reportSiteBrokenNote.hidden = true;
     reportSiteAuditedSection.hidden = true;
     reportSiteAuditedList.textContent = "";
     reportSiteFailedSection.hidden = true;
@@ -579,6 +665,14 @@
     siteCoverageBanner.textContent = "";
     siteCoverageBanner.hidden = true;
     siteCoverageBanner.className = "alert alert-info";
+    siteBrokenLinksSection.hidden = true;
+    siteBrokenLinksCount.textContent = "";
+    siteBrokenLinksCount.className = "count-badge count-neutral";
+    siteBrokenLinksEmpty.textContent = "";
+    siteBrokenLinksEmpty.hidden = true;
+    siteBrokenLinksNote.textContent = "";
+    siteBrokenLinksNote.hidden = true;
+    siteBrokenLinksList.textContent = "";
     siteResultPages.textContent = "";
   }
 
@@ -1056,6 +1150,57 @@
     siteCoverageBanner.className = payload.coverage_partial ? "alert alert-warn" : "alert alert-info";
     siteCoverageBanner.hidden = !siteCoverageBanner.textContent;
 
+    const brokenLinks = Array.isArray(payload.broken_links) ? payload.broken_links : [];
+    const brokenCount =
+      typeof payload.broken_links_count === "number"
+        ? payload.broken_links_count
+        : brokenLinks.length;
+    siteBrokenLinksList.textContent = "";
+    siteBrokenLinksEmpty.textContent = "";
+    siteBrokenLinksEmpty.hidden = true;
+    siteBrokenLinksNote.textContent = "";
+    siteBrokenLinksNote.hidden = true;
+    const targetWord = brokenCount === 1 ? "target" : "targets";
+    siteBrokenLinksCount.textContent = `${brokenCount} distinct ${targetWord}`;
+    siteBrokenLinksCount.className =
+      brokenCount > 0 ? "count-badge count-miss" : "count-badge count-pass";
+    if (brokenLinks.length > 0) {
+      for (const broken of brokenLinks) {
+        const item = document.createElement("li");
+        item.className = "check-item";
+
+        const head = document.createElement("div");
+        head.className = "check-item-head";
+
+        const urlText = document.createElement("span");
+        urlText.className = "site-page-url";
+        urlText.textContent = formatBrokenTargetLabel(broken);
+
+        const statusBadge = renderSiteBadge(
+          "status-badge status-missing",
+          `HTTP ${broken.status_code}`
+        );
+
+        head.append(urlText, statusBadge);
+        item.append(head);
+
+        const sources = document.createElement("p");
+        sources.className = "site-broken-sources";
+        sources.textContent = formatBrokenSourcesText(broken);
+        item.append(sources);
+
+        siteBrokenLinksList.append(item);
+      }
+    } else {
+      siteBrokenLinksEmpty.textContent = NO_BROKEN_LINKS_MESSAGE;
+      siteBrokenLinksEmpty.hidden = false;
+    }
+    if (payload.link_tracking_truncated) {
+      siteBrokenLinksNote.textContent = LINK_TRACKING_TRUNCATED_MESSAGE;
+      siteBrokenLinksNote.hidden = false;
+    }
+    siteBrokenLinksSection.hidden = false;
+
     siteResultPages.textContent = "";
     for (const page of payload.pages) {
       const item = document.createElement("li");
@@ -1145,6 +1290,20 @@
       skipped_reasons: Array.isArray(payload.skipped_reasons) ? payload.skipped_reasons : [],
       coverage_partial: Boolean(payload.coverage_partial),
       coverage_message: payload.coverage_message || "",
+      link_tracking_truncated: Boolean(payload.link_tracking_truncated),
+      broken_links: brokenLinks.map((broken) => ({
+        url: broken.url || "",
+        status_code: broken.status_code,
+        final_url: broken.final_url || null,
+        source_pages: Array.isArray(broken.source_pages) ? broken.source_pages.slice() : [],
+        source_count:
+          typeof broken.source_count === "number"
+            ? broken.source_count
+            : Array.isArray(broken.source_pages)
+              ? broken.source_pages.length
+              : 0,
+        sources_truncated: Boolean(broken.sources_truncated),
+      })),
       pages: payload.pages.map((page) => ({
         url: page.url || "",
         status: page.status,

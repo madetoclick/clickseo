@@ -10,6 +10,7 @@ from urllib.robotparser import RobotFileParser
 from clickseo.__main__ import main
 from clickseo.crawl import (
     DEFAULT_MAX_PAGES,
+    BrokenInternalLink,
     PageAuditResult,
     SiteAuditResult,
     SkippedLink,
@@ -710,6 +711,224 @@ class TestCrawlSiteOffline(unittest.TestCase):
         self.assertIn("googlebot-only", (priv_checks["indexability"].detail or "").lower())
         self.assertEqual(result.pages[1].issues, ())
 
+    def test_extract_anchor_links_respects_valid_base_href_and_ignores_invalid(self) -> None:
+        html_valid = (
+            '<html><head><base href="https://example.com/docs/"></head>'
+            '<body><a href="guide">Guide</a><a href="missing#sec">Missing</a></body></html>'
+        )
+        self.assertEqual(
+            extract_anchor_links(html_valid, "https://example.com/start"),
+            ["https://example.com/docs/guide", "https://example.com/docs/missing#sec"],
+        )
+
+        html_invalid = (
+            '<html><head><base href="javascript:alert(1)"></head>'
+            '<body><a href="guide">Guide</a></body></html>'
+        )
+        self.assertEqual(
+            extract_anchor_links(html_invalid, "https://example.com/blog/post"),
+            ["https://example.com/blog/guide"],
+        )
+
+        html_body_base = (
+            '<html><head></head><body><base href="https://example.com/ignored/">'
+            '<a href="guide">Guide</a></body></html>'
+        )
+        self.assertEqual(
+            extract_anchor_links(html_body_base, "https://example.com/blog/post"),
+            ["https://example.com/blog/guide"],
+        )
+
+    def test_broken_links_shared_target_repeated_anchors_and_late_source(self) -> None:
+        requests: list[str] = []
+        pages = {
+            "https://example.com/": (
+                '<html><head><title>Home</title></head><body><h1>Home</h1>'
+                '<a href="/missing#one">M1</a>'
+                '<a href="/missing#two">M2</a>'
+                '<a href="/about">About</a>'
+                "</body></html>"
+            ),
+            # /about is audited AFTER /missing has already returned 404.
+            "https://example.com/about": (
+                '<html><head><title>About</title></head><body><h1>About</h1>'
+                '<a href="/missing">Missing again</a>'
+                '<a href="/missing">Missing dup</a>'
+                "</body></html>"
+            ),
+        }
+
+        def fake_fetch(url: str, *, redirect_validator=None) -> FetchResult:
+            del redirect_validator
+            requests.append(url)
+            if url == "https://example.com/missing":
+                raise FetchError("Request failed with HTTP 404 Not Found.", http_status=404, final_url=url)
+            return FetchResult(final_url=url, html=pages[url], redirects=0)
+
+        result = crawl_site(
+            "https://example.com/",
+            max_pages=5,
+            robots_fetcher=lambda _u: _make_robots(None),
+            page_fetcher=fake_fetch,
+            sleep_fn=lambda _s: None,
+        )
+
+        # No extra requests, HEADs, or retries beyond the 3 BFS page attempts.
+        self.assertEqual(
+            requests,
+            ["https://example.com/", "https://example.com/missing", "https://example.com/about"],
+        )
+        self.assertEqual(result.attempts, 3)
+        self.assertEqual(result.audited_count, 2)
+        self.assertEqual(result.failed_count, 1)
+        self.assertEqual(len(result.broken_links), 1)
+
+        broken = result.broken_links[0]
+        self.assertEqual(broken.url, "https://example.com/missing")
+        self.assertEqual(broken.status_code, 404)
+        self.assertIsNone(broken.final_url)
+        self.assertEqual(broken.source_count, 2)
+        self.assertEqual(broken.source_pages, ("https://example.com/", "https://example.com/about"))
+        self.assertFalse(broken.sources_truncated)
+        self.assertFalse(result.link_tracking_truncated)
+
+    def test_broken_link_redirect_to_410_and_fetch_html_structured_status(self) -> None:
+        first_conn = _FakeConn(_FakeResponse(status=301, headers={"Location": "/removed"}))
+        second_conn = _FakeConn(_FakeResponse(status=404, reason="Not Found"))
+        with (
+            mock.patch("clickseo.fetch.socket.getaddrinfo", return_value=[_addrinfo(PUBLIC_IPV4)]),
+            mock.patch("clickseo.fetch.socket.socket", side_effect=[_FakeSocket(), _FakeSocket()]),
+            mock.patch("clickseo.fetch._PinnedHTTPSConnection", side_effect=[first_conn, second_conn]),
+        ):
+            with self.assertRaises(FetchError) as ctx:
+                fetch_html("https://example.com/old")
+        self.assertEqual(ctx.exception.http_status, 404)
+        self.assertEqual(ctx.exception.final_url, "https://example.com/removed")
+
+        def fake_fetch(url: str, *, redirect_validator=None) -> FetchResult:
+            del redirect_validator
+            if url == "https://example.com/":
+                return FetchResult(
+                    final_url=url,
+                    html='<html><head><title>H</title></head><body><h1>H</h1><a href="/legacy">Old</a></body></html>',
+                    redirects=0,
+                )
+            raise FetchError(
+                "Request failed with HTTP 410 Gone.",
+                http_status=410,
+                final_url="https://example.com/archived?secret=1",
+            )
+
+        result = crawl_site(
+            "https://example.com/",
+            max_pages=4,
+            robots_fetcher=lambda _u: _make_robots(None),
+            page_fetcher=fake_fetch,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(len(result.broken_links), 1)
+        broken = result.broken_links[0]
+        self.assertEqual(broken.url, "https://example.com/legacy")
+        self.assertEqual(broken.status_code, 410)
+        self.assertEqual(broken.final_url, "https://example.com/archived?secret=1")
+        self.assertEqual(broken.source_pages, ("https://example.com/",))
+
+    def test_non_404_failures_start_url_404_and_skipped_links_are_not_broken(self) -> None:
+        # Start URL failing with 404 alone is NOT reported as a broken internal link.
+        start_only = crawl_site(
+            "https://example.com/",
+            max_pages=3,
+            robots_fetcher=lambda _u: _make_robots(None),
+            page_fetcher=lambda u, **_kw: (_ for _ in ()).throw(
+                FetchError("Request failed with HTTP 404 Not Found.", http_status=404, final_url=u)
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(start_only.failed_count, 1)
+        self.assertEqual(start_only.broken_links, ())
+
+        # 403, 500, timeout, TLS, error mentioning "404" without structured status, skipped, and unvisited.
+        robots = _make_robots("User-agent: *\nDisallow: /blocked\n")
+        home = (
+            '<html><head><title>H</title></head><body><h1>H</h1>'
+            '<a href="/forbidden">403</a>'
+            '<a href="/error">500</a>'
+            '<a href="/slow">timeout</a>'
+            '<a href="/fake-msg">fake</a>'
+            '<a href="/blocked">robots</a>'
+            '<a href="/doc.pdf">pdf</a>'
+            '<a href="/unvisited">unvisited</a>'
+            "</body></html>"
+        )
+        errors = {
+            "https://example.com/forbidden": FetchError("HTTP 403 Forbidden", http_status=403),
+            "https://example.com/error": FetchError("HTTP 500 Server Error", http_status=500),
+            "https://example.com/slow": FetchError("Request timed out."),
+            # Must NOT match string "404" when http_status is None.
+            "https://example.com/fake-msg": FetchError("Upstream proxy said HTTP 404 in text"),
+        }
+
+        def fake_fetch(url: str, *, redirect_validator=None) -> FetchResult:
+            del redirect_validator
+            if url in errors:
+                raise errors[url]
+            return FetchResult(final_url=url, html=home, redirects=0)
+
+        result = crawl_site(
+            "https://example.com/",
+            max_pages=5,
+            robots_fetcher=lambda _u: robots,
+            page_fetcher=fake_fetch,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(result.failed_count, 4)
+        self.assertEqual(result.queued_remaining, 1)
+        self.assertEqual(result.broken_links, ())
+
+    def test_broken_link_source_tracking_bounds_and_truncation(self) -> None:
+        pages = {
+            "https://example.com/": (
+                '<html><head><title>H</title></head><body><h1>H</h1>'
+                '<a href="/missing">M</a><a href="/a">A</a></body></html>'
+            ),
+            "https://example.com/a": (
+                '<html><head><title>A</title></head><body><h1>A</h1>'
+                '<a href="/missing">M</a></body></html>'
+            ),
+        }
+
+        def fake_fetch(url: str, *, redirect_validator=None) -> FetchResult:
+            del redirect_validator
+            if url == "https://example.com/missing":
+                raise FetchError("HTTP 404 Not Found.", http_status=404, final_url=url)
+            return FetchResult(final_url=url, html=pages[url], redirects=0)
+
+        result = crawl_site(
+            "https://example.com/",
+            max_pages=5,
+            max_sources_per_target=1,
+            robots_fetcher=lambda _u: _make_robots(None),
+            page_fetcher=fake_fetch,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(result.link_tracking_truncated)
+        self.assertEqual(len(result.broken_links), 1)
+        broken = result.broken_links[0]
+        self.assertEqual(broken.source_count, 2)
+        self.assertEqual(broken.source_pages, ("https://example.com/",))
+        self.assertTrue(broken.sources_truncated)
+
+        # Target cap sets link_tracking_truncated as well.
+        capped = crawl_site(
+            "https://example.com/",
+            max_pages=1,
+            max_tracked_targets=1,
+            robots_fetcher=lambda _u: _make_robots(None),
+            page_fetcher=lambda u, **_kw: FetchResult(u, pages["https://example.com/"], 0),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(capped.link_tracking_truncated)
+
     def test_validates_max_pages_bounds(self) -> None:
         for bad in (0, -1, 11, 100, True, False):
             with self.subTest(bad=bad):
@@ -756,8 +975,56 @@ class TestCliSiteMode(unittest.TestCase):
         self.assertIn("Title: PASS | Meta description: MISSING | H1: PASS", stdout)
         self.assertIn("[FAILED] https://example.com/broken", stdout)
         self.assertIn("Totals: 2 audited, 2 skipped, 1 failed (3/3 page attempts)", stdout)
+        self.assertIn("No broken internal links detected in checked pages.", stdout)
         self.assertIn("Coverage: Partial", stdout)
         self.assertNotIn("complete website audit", stdout.lower())
+
+    def test_cli_site_reports_and_masks_broken_internal_links(self) -> None:
+        fake_result = SiteAuditResult(
+            start_url="https://user:pass@example.com/?ref=1#top",
+            max_pages=5,
+            attempts=4,
+            pages=(
+                PageAuditResult("https://example.com/?s=1", "audited", issues=()),
+                PageAuditResult("https://example.com/about?s=2", "audited", issues=()),
+                PageAuditResult(
+                    "https://example.com/old?token=secret#a",
+                    "failed",
+                    error="Request failed with HTTP 404 Not Found: https://user:pass@example.com/gone?x=9#b",
+                ),
+                PageAuditResult(
+                    "https://example.com/slow?session=xyz",
+                    "failed",
+                    error="Request timed out.",
+                ),
+            ),
+            skipped=(),
+            queued_remaining=0,
+            crawl_delay=0.0,
+            robots_status=404,
+            broken_links=(
+                BrokenInternalLink(
+                    url="https://example.com/old?token=secret#a",
+                    status_code=404,
+                    final_url="https://example.com/gone?dest=secret#c",
+                    source_pages=("https://example.com/?s=1",),
+                    source_count=2,
+                    sources_truncated=True,
+                ),
+            ),
+            link_tracking_truncated=True,
+        )
+        with mock.patch("clickseo.__main__.crawl_site", return_value=fake_result):
+            code, stdout, stderr = self._run_main(["--site", "https://example.com/"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertIn("Broken internal links (1 distinct target):", stdout)
+        self.assertIn("[HTTP 404] https://example.com/old -> https://example.com/gone", stdout)
+        self.assertIn("Linked from (2; showing first 1): https://example.com/", stdout)
+        self.assertIn("safety limit", stdout.lower())
+        for secret in ("user:pass", "token=secret", "dest=secret", "session=xyz", "ref=1", "x=9", "#top", "#a", "#b", "#c"):
+            self.assertNotIn(secret, stdout)
 
     def test_cli_site_default_max_pages_and_argument_errors(self) -> None:
         fake_result = SiteAuditResult(

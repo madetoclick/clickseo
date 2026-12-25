@@ -2,7 +2,13 @@ import argparse
 import sys
 from pathlib import Path
 
-from clickseo.audit import CORE_CHECKS, CheckResult, audit_page
+from clickseo.audit import (
+    CORE_CHECKS,
+    CheckResult,
+    audit_page,
+    sanitize_display_error,
+    sanitize_display_url,
+)
 from clickseo.crawl import DEFAULT_MAX_PAGES, MAX_PAGES_LIMIT, MIN_PAGES, SiteAuditResult, crawl_site
 from clickseo.fetch import FetchError, fetch_html
 
@@ -69,7 +75,7 @@ def _fallback_page_checks(issues: tuple[str, ...]) -> tuple[CheckResult, ...]:
 
 def _print_site_report(result: SiteAuditResult) -> None:
     print(
-        f"ClickSEO Site Audit: {result.start_url} "
+        f"ClickSEO Site Audit: {sanitize_display_url(result.start_url)} "
         f"(limited single-origin crawl, max {result.max_pages} pages)"
     )
     if result.crawl_delay > 0:
@@ -82,17 +88,50 @@ def _print_site_report(result: SiteAuditResult) -> None:
     print()
 
     for page in result.pages:
+        shown_url = sanitize_display_url(page.url)
         if page.status == "failed":
-            print(f"[FAILED] {page.url}")
-            print(f"  Error: {page.error}")
+            print(f"[FAILED] {shown_url}")
+            print(f"  Error: {sanitize_display_error(page.error or 'Request failed.')}")
             continue
         checks = page.checks if page.checks else _fallback_page_checks(page.issues)
         statuses = " | ".join(f"{check.label}: {check.status}" for check in checks)
-        print(f"[AUDITED] {page.url}")
+        print(f"[AUDITED] {shown_url}")
         print(f"  {statuses}")
         for check in checks:
             if check.status == "REVIEW" and check.detail:
-                print(f"  {check.label}: {check.detail}")
+                print(f"  {check.label}: {sanitize_display_error(check.detail)}")
+
+    print()
+    if result.broken_links:
+        count = len(result.broken_links)
+        target_word = "target" if count == 1 else "targets"
+        print(f"Broken internal links ({count} distinct {target_word}):")
+        for broken in result.broken_links:
+            shown_target = sanitize_display_url(broken.url)
+            if broken.final_url:
+                shown_dest = sanitize_display_url(broken.final_url)
+                target_label = f"{shown_target} -> {shown_dest}"
+            else:
+                target_label = shown_target
+            print(f"  [HTTP {broken.status_code}] {target_label}")
+            shown_sources = ", ".join(
+                sanitize_display_url(source) for source in broken.source_pages
+            )
+            if broken.sources_truncated:
+                print(
+                    f"    Linked from ({broken.source_count}; showing first "
+                    f"{len(broken.source_pages)}): {shown_sources}"
+                )
+            else:
+                print(f"    Linked from ({broken.source_count}): {shown_sources}")
+    else:
+        print("Broken internal links: No broken internal links detected in checked pages.")
+
+    if result.link_tracking_truncated:
+        print(
+            "  Note: Link source tracking reached its safety limit; "
+            "some targets or source pages may be omitted."
+        )
 
     print()
     print(

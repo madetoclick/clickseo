@@ -278,6 +278,28 @@ body {
   margin-top: 0.75rem;
 }
 
+.site-broken-section {
+  margin-top: 1.15rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+
+.site-broken-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.site-broken-sources {
+  margin: 0.45rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .site-page-url {
   font-family: var(--font-mono);
   font-size: 0.86rem;
@@ -561,6 +583,8 @@ body {
   padding: 0.2rem 0.55rem;
   border-radius: 6px;
   border: 1px solid transparent;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-pass {
@@ -942,6 +966,14 @@ body {
     print-color-adjust: exact;
   }
 
+  .print-broken-sources {
+    margin: 4pt 0 0;
+    font-size: 8.6pt;
+    color: #374151;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
   .print-check-list {
     list-style: none;
     margin: 0;
@@ -979,6 +1011,8 @@ body {
     padding: 2pt 6pt;
     border-radius: 4pt;
     border: 1pt solid transparent;
+    white-space: nowrap;
+    flex-shrink: 0;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }

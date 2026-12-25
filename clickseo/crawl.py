@@ -29,6 +29,9 @@ MIN_PAGES = 1
 MAX_PAGES_LIMIT = 10
 MAX_PENDING_QUEUE = 100
 MAX_CRAWL_DELAY_SECONDS = 10.0
+BROKEN_HTTP_STATUSES = frozenset({404, 410})
+MAX_SOURCES_PER_TARGET = 50
+MAX_TRACKED_LINK_TARGETS = 200
 
 NON_HTML_EXTENSIONS = frozenset(
     {
@@ -90,15 +93,30 @@ NON_HTML_EXTENSIONS = frozenset(
 class _AnchorLinkParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
+        self._in_head = False
+        self.base_hrefs: list[str] = []
         self.hrefs: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "head":
+            self._in_head = True
+            return
+        if tag == "base" and self._in_head:
+            for key, value in attrs:
+                if key.lower() == "href" and value is not None and value.strip():
+                    self.base_hrefs.append(value.strip())
+                    break
+            return
         if tag != "a":
             return
         for key, value in attrs:
             if key.lower() == "href" and value is not None:
                 self.hrefs.append(value)
                 break
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "head":
+            self._in_head = False
 
 
 @dataclass(frozen=True)
@@ -118,6 +136,16 @@ class SkippedLink:
 
 
 @dataclass(frozen=True)
+class BrokenInternalLink:
+    url: str
+    status_code: int
+    final_url: str | None = None
+    source_pages: tuple[str, ...] = ()
+    source_count: int = 0
+    sources_truncated: bool = False
+
+
+@dataclass(frozen=True)
 class SiteAuditResult:
     start_url: str
     max_pages: int
@@ -127,6 +155,8 @@ class SiteAuditResult:
     queued_remaining: int
     crawl_delay: float
     robots_status: int
+    broken_links: tuple[BrokenInternalLink, ...] = ()
+    link_tracking_truncated: bool = False
 
     @property
     def audited_count(self) -> int:
@@ -140,19 +170,33 @@ class SiteAuditResult:
     def skipped_count(self) -> int:
         return len(self.skipped)
 
+    @property
+    def broken_link_count(self) -> int:
+        return len(self.broken_links)
+
 
 def extract_anchor_links(html: str, base_url: str) -> list[str]:
-    """Extract and resolve HTTP(S)/candidate anchor hrefs relative to base_url."""
+    """Extract and resolve anchor hrefs against base_url or a valid <base href>."""
     parser = _AnchorLinkParser()
     parser.feed(html)
     parser.close()
+
+    effective_base = base_url
+    if parser.base_hrefs:
+        candidate = urljoin(base_url, parser.base_hrefs[0])
+        try:
+            validated_base = validate_url(candidate)
+        except FetchError:
+            effective_base = base_url
+        else:
+            effective_base = validated_base.url
 
     resolved: list[str] = []
     for raw_href in parser.hrefs:
         href = raw_href.strip()
         if not href or href.startswith("#"):
             continue
-        resolved.append(urljoin(base_url, href))
+        resolved.append(urljoin(effective_base, href))
     return resolved
 
 
@@ -199,6 +243,8 @@ def crawl_site(
     *,
     max_pages: int = DEFAULT_MAX_PAGES,
     max_queue: int = MAX_PENDING_QUEUE,
+    max_sources_per_target: int = MAX_SOURCES_PER_TARGET,
+    max_tracked_targets: int = MAX_TRACKED_LINK_TARGETS,
     robots_fetcher: Callable[[str], RobotsResult] = fetch_robots_txt,
     page_fetcher: Callable[..., FetchResult] = fetch_html,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -237,7 +283,33 @@ def crawl_site(
     skipped_seen: set[tuple[str, str]] = set()
     skipped: list[SkippedLink] = []
     pages: list[PageAuditResult] = []
+    link_sources: dict[str, list[str]] = {}
+    link_source_seen: dict[str, set[str]] = {}
+    link_source_counts: dict[str, int] = {}
+    broken_targets: dict[str, tuple[int, str | None]] = {}
+    link_tracking_truncated = False
     attempts = 0
+
+    def record_link_source(target_url: str, source_url: str) -> None:
+        nonlocal link_tracking_truncated
+        if target_url not in link_sources:
+            if len(link_sources) >= max_tracked_targets:
+                link_tracking_truncated = True
+                return
+            link_sources[target_url] = []
+            link_source_seen[target_url] = set()
+            link_source_counts[target_url] = 0
+
+        seen = link_source_seen[target_url]
+        if source_url in seen:
+            return
+        seen.add(source_url)
+        link_source_counts[target_url] += 1
+        stored = link_sources[target_url]
+        if len(stored) < max_sources_per_target:
+            stored.append(source_url)
+        else:
+            link_tracking_truncated = True
 
     def record_skip(url: str, reason: str) -> None:
         key = (url, reason)
@@ -272,6 +344,16 @@ def crawl_site(
         try:
             result = page_fetcher(candidate_url, redirect_validator=validate_redirect)
         except FetchError as exc:
+            if exc.http_status in BROKEN_HTTP_STATUSES:
+                fail_final_url: str | None = None
+                if exc.final_url:
+                    try:
+                        normalized_fail = canonicalize_url(exc.final_url)
+                    except FetchError:
+                        normalized_fail = exc.final_url
+                    if normalized_fail != candidate_url:
+                        fail_final_url = normalized_fail
+                broken_targets[candidate_url] = (exc.http_status, fail_final_url)
             pages.append(PageAuditResult(url=candidate_url, status="failed", error=str(exc)))
             continue
 
@@ -317,6 +399,7 @@ def crawl_site(
                 continue
 
             if normalized_link in visited or normalized_link in queued_set:
+                record_link_source(normalized_link, final_url)
                 continue
 
             if not _can_fetch(robots, normalized_link):
@@ -327,8 +410,27 @@ def crawl_site(
                 record_skip(normalized_link, "queue_limit")
                 continue
 
+            record_link_source(normalized_link, final_url)
             queue.append(normalized_link)
             queued_set.add(normalized_link)
+
+    broken_links: list[BrokenInternalLink] = []
+    for target_url, (status_code, fail_final_url) in broken_targets.items():
+        source_count = link_source_counts.get(target_url, 0)
+        if source_count == 0:
+            # A failed start URL with no linking audited page is not a broken internal link.
+            continue
+        stored_sources = tuple(link_sources.get(target_url, ()))
+        broken_links.append(
+            BrokenInternalLink(
+                url=target_url,
+                status_code=status_code,
+                final_url=fail_final_url,
+                source_pages=stored_sources,
+                source_count=source_count,
+                sources_truncated=source_count > len(stored_sources),
+            )
+        )
 
     return SiteAuditResult(
         start_url=canonical_start,
@@ -339,4 +441,6 @@ def crawl_site(
         queued_remaining=len(queue),
         crawl_delay=crawl_delay,
         robots_status=robots.status,
+        broken_links=tuple(broken_links),
+        link_tracking_truncated=link_tracking_truncated,
     )

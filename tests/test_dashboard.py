@@ -18,7 +18,7 @@ from clickseo.dashboard import (
     prepare_meta_description_preview,
     sanitize_filename,
 )
-from clickseo.crawl import PageAuditResult, SiteAuditResult, SkippedLink
+from clickseo.crawl import BrokenInternalLink, PageAuditResult, SiteAuditResult, SkippedLink
 from clickseo.fetch import FetchError, FetchResult
 
 
@@ -748,6 +748,57 @@ class TestDashboardServer(unittest.TestCase):
         self.assertEqual(len(data["skipped_reasons"]), 2)
         self.assertEqual(data["pages"][1]["status"], "failed")
         self.assertIn("404", data["pages"][1]["error"])
+        self.assertEqual(data["broken_links_count"], 0)
+        self.assertEqual(data["broken_links"], [])
+        self.assertFalse(data["link_tracking_truncated"])
+
+    def test_audit_site_serializes_broken_internal_links_and_truncation(self) -> None:
+        fake_result = SiteAuditResult(
+            start_url="https://example.com/",
+            max_pages=5,
+            attempts=4,
+            pages=(
+                PageAuditResult("https://example.com/", "audited", issues=()),
+                PageAuditResult("https://example.com/about", "audited", issues=()),
+                PageAuditResult("https://example.com/missing", "failed", error="Request failed with HTTP 404 Not Found."),
+                PageAuditResult("https://example.com/timeout", "failed", error="Request timed out."),
+            ),
+            skipped=(),
+            queued_remaining=0,
+            crawl_delay=0.0,
+            robots_status=404,
+            broken_links=(
+                BrokenInternalLink(
+                    url="https://example.com/missing?a=1",
+                    status_code=404,
+                    final_url="https://example.com/gone?b=2",
+                    source_pages=("https://example.com/", "https://example.com/about"),
+                    source_count=3,
+                    sources_truncated=True,
+                ),
+            ),
+            link_tracking_truncated=True,
+        )
+        with mock.patch("clickseo.dashboard.crawl_site", return_value=fake_result):
+            status, _, body = self._request(
+                "POST",
+                "/api/audit-site",
+                body=json.dumps({"url": "https://example.com/", "max_pages": 5}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["broken_links_count"], 1)
+        self.assertTrue(data["link_tracking_truncated"])
+        self.assertEqual(len(data["broken_links"]), 1)
+        item = data["broken_links"][0]
+        self.assertEqual(item["url"], "https://example.com/missing?a=1")
+        self.assertEqual(item["status_code"], 404)
+        self.assertEqual(item["final_url"], "https://example.com/gone?b=2")
+        self.assertEqual(item["source_count"], 3)
+        self.assertTrue(item["sources_truncated"])
+        self.assertEqual(data["failed"], 2)
+        self.assertNotIn("html", data)
 
     def test_audit_site_defaults_max_pages_and_validates_inputs(self) -> None:
         fake_result = SiteAuditResult(

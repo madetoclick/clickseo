@@ -30,6 +30,17 @@ REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 class FetchError(Exception):
     """Raised when a URL cannot be safely fetched or audited as UTF-8 HTML."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        final_url: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.final_url = final_url
+
 
 @dataclass(frozen=True)
 class ValidatedURL:
@@ -487,7 +498,11 @@ def fetch_html(
 
             if not (200 <= response.status < 300):
                 reason = f" {response.reason}" if response.reason else ""
-                raise FetchError(f"Request failed with HTTP {response.status}{reason}.")
+                raise FetchError(
+                    f"Request failed with HTTP {response.status}{reason}.",
+                    http_status=response.status,
+                    final_url=target.url,
+                )
 
             encoding = (response.getheader("Content-Encoding") or "").strip().lower()
             if encoding and encoding != "identity":
