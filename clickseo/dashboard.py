@@ -3,14 +3,22 @@ from __future__ import annotations
 import html as html_lib
 import json
 import re
+import threading
 from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-from clickseo.__main__ import CHECKS
+from clickseo.__main__ import CHECKS, SKIP_REASON_LABELS
 from clickseo.audit import audit_html
+from clickseo.crawl import (
+    DEFAULT_MAX_PAGES,
+    MAX_PAGES_LIMIT,
+    MIN_PAGES,
+    SiteAuditResult,
+    crawl_site,
+)
 from clickseo.fetch import FetchError, fetch_html
 
 HOST = "127.0.0.1"
@@ -139,6 +147,89 @@ def build_report(filename: str, html: str) -> dict[str, object]:
         "missing": missing,
         "total": len(CHECKS),
         "checks": checks,
+    }
+
+
+def serialize_site_audit(result: SiteAuditResult) -> dict[str, object]:
+    """Serialize a SiteAuditResult to JSON without returning raw HTML."""
+    skipped_counts: dict[str, int] = {}
+    for item in result.skipped:
+        skipped_counts[item.reason] = skipped_counts.get(item.reason, 0) + 1
+    skipped_reasons = [
+        {
+            "reason": reason,
+            "label": SKIP_REASON_LABELS.get(reason, reason),
+            "count": count,
+        }
+        for reason, count in skipped_counts.items()
+    ]
+
+    pages_data: list[dict[str, object]] = []
+    for page in result.pages:
+        if page.status == "failed":
+            pages_data.append(
+                {
+                    "url": page.url,
+                    "status": "failed",
+                    "error": page.error or "Request failed.",
+                    "checks": [],
+                }
+            )
+            continue
+
+        issues = set(page.issues)
+        checks = [
+            {
+                "code": code,
+                "label": label,
+                "status": "MISSING" if code in issues else "PASS",
+                "fix": fix if code in issues else None,
+            }
+            for code, label, fix in CHECKS
+        ]
+        pages_data.append(
+            {
+                "url": page.url,
+                "status": "audited",
+                "error": None,
+                "checks": checks,
+            }
+        )
+
+    if result.queued_remaining > 0:
+        coverage_partial = True
+        coverage_message = (
+            f"Partial coverage — stopped at the {result.max_pages}-page limit "
+            f"with {result.queued_remaining} queued page(s) not visited."
+        )
+    elif result.failed_count > 0 or result.skipped_count > 0:
+        coverage_partial = True
+        coverage_message = (
+            f"Partial coverage — limited crawl (max {result.max_pages} pages); "
+            "not all linked pages were audited."
+        )
+    else:
+        coverage_partial = False
+        coverage_message = (
+            f"Limited crawl checked {result.audited_count} discovered same-origin HTML page(s) "
+            f"(max {result.max_pages}); this is not a complete website audit."
+        )
+
+    return {
+        "source": "site",
+        "start_url": result.start_url,
+        "max_pages": result.max_pages,
+        "attempts": result.attempts,
+        "audited": result.audited_count,
+        "skipped": result.skipped_count,
+        "failed": result.failed_count,
+        "queued_remaining": result.queued_remaining,
+        "crawl_delay": result.crawl_delay,
+        "robots_status": result.robots_status,
+        "skipped_reasons": skipped_reasons,
+        "coverage_partial": coverage_partial,
+        "coverage_message": coverage_message,
+        "pages": pages_data,
     }
 
 
@@ -391,6 +482,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._handle_audit()
             elif self.path == "/api/audit-url":
                 self._handle_audit_url()
+            elif self.path == "/api/audit-site":
+                self._handle_audit_site()
             elif self.path == "/api/preview-fix":
                 self._handle_preview_fix()
             else:
@@ -462,6 +555,63 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if missing_description:
             report["html"] = result.html
         self._send_json(HTTPStatus.OK, report)
+
+    def _handle_audit_site(self) -> None:
+        if self._content_type() != "application/json":
+            raise _PayloadError(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json.",
+            )
+
+        body = _read_request_body(
+            self,
+            max_bytes=MAX_URL_REQUEST_BYTES,
+            limit_message="Request body exceeds the 8 KiB size limit.",
+        )
+        text = _decode_utf8(body, "Request body is not valid UTF-8.")
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise _PayloadError(HTTPStatus.BAD_REQUEST, "Request body must be valid JSON.") from exc
+
+        allowed_keys = {"url", "max_pages"}
+        if not isinstance(data, dict) or "url" not in data or not set(data.keys()).issubset(allowed_keys):
+            raise _PayloadError(
+                HTTPStatus.BAD_REQUEST,
+                "Request body must be a JSON object with 'url' and optional 'max_pages'.",
+            )
+
+        raw_url = data.get("url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            raise _PayloadError(HTTPStatus.BAD_REQUEST, "Please enter a public HTTP(S) starting URL.")
+
+        raw_max_pages = data.get("max_pages", DEFAULT_MAX_PAGES)
+        if not isinstance(raw_max_pages, int) or isinstance(raw_max_pages, bool):
+            raise _PayloadError(
+                HTTPStatus.BAD_REQUEST,
+                f"Page limit must be an integer between {MIN_PAGES} and {MAX_PAGES_LIMIT}.",
+            )
+        if raw_max_pages < MIN_PAGES or raw_max_pages > MAX_PAGES_LIMIT:
+            raise _PayloadError(
+                HTTPStatus.BAD_REQUEST,
+                f"Page limit must be between {MIN_PAGES} and {MAX_PAGES_LIMIT}.",
+            )
+
+        crawl_lock: threading.Lock = self.server.crawl_lock  # type: ignore[attr-defined]
+        if not crawl_lock.acquire(blocking=False):
+            raise _PayloadError(
+                HTTPStatus.CONFLICT,
+                "Another website crawl is already running. Wait for it to finish before starting a new one.",
+            )
+
+        try:
+            result = crawl_site(raw_url.strip(), max_pages=raw_max_pages)
+        except FetchError as exc:
+            raise _PayloadError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+        finally:
+            crawl_lock.release()
+
+        self._send_json(HTTPStatus.OK, serialize_site_audit(result))
 
     def _handle_preview_fix(self) -> None:
         if self._content_type() != "application/json":
@@ -569,10 +719,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return
 
 
-def create_server(host: str = HOST, port: int = PORT) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((host, port), DashboardHandler)
-    server.daemon_threads = True
-    return server
+class DashboardServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_class: type[BaseHTTPRequestHandler],
+    ) -> None:
+        super().__init__(server_address, handler_class)
+        self.crawl_lock = threading.Lock()
+
+
+def create_server(host: str = HOST, port: int = PORT) -> DashboardServer:
+    return DashboardServer((host, port), DashboardHandler)
 
 
 def main() -> int:

@@ -18,6 +18,7 @@ from clickseo.dashboard import (
     prepare_meta_description_preview,
     sanitize_filename,
 )
+from clickseo.crawl import PageAuditResult, SiteAuditResult, SkippedLink
 from clickseo.fetch import FetchError, FetchResult
 
 
@@ -143,6 +144,8 @@ class TestDashboardServer(unittest.TestCase):
         self.assertIn('id="preview-fix-btn" class="btn btn-secondary" type="submit" disabled', html)
         self.assertIn('id="print-report-btn"', html)
         self.assertIn('id="print-report"', html)
+        self.assertIn('id="mode-site-btn"', html)
+        self.assertIn('id="site-panel"', html)
         self.assertIn("Proposed fix — not applied", html)
 
         status, _, css_body = self._request("GET", "/static/styles.css")
@@ -527,6 +530,196 @@ class TestDashboardServer(unittest.TestCase):
         )
         self.assertEqual(status, 415)
         self.assertIn("application/json", json.loads(body.decode("utf-8"))["error"].lower())
+
+    def test_audit_site_endpoint_reuses_crawl_site_without_returning_raw_html(self) -> None:
+        fake_result = SiteAuditResult(
+            start_url="https://example.com/",
+            max_pages=4,
+            attempts=3,
+            pages=(
+                PageAuditResult("https://example.com/", "audited", issues=()),
+                PageAuditResult("https://example.com/missing", "failed", error="Request failed with HTTP 404 Not Found."),
+                PageAuditResult("https://example.com/about", "audited", issues=("missing_description",)),
+            ),
+            skipped=(
+                SkippedLink("https://other.example/", "external_origin"),
+                SkippedLink("https://example.com/file.pdf", "non_html_file"),
+            ),
+            queued_remaining=1,
+            crawl_delay=1.5,
+            robots_status=200,
+        )
+
+        with mock.patch("clickseo.dashboard.crawl_site", return_value=fake_result) as mock_crawl:
+            status, headers, body = self._request(
+                "POST",
+                "/api/audit-site",
+                body=json.dumps({"url": "https://example.com/", "max_pages": 4}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": f"http://127.0.0.1:{self.port}",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            )
+
+        mock_crawl.assert_called_once_with("https://example.com/", max_pages=4)
+        self.assertEqual(status, 200)
+        self.assertNotIn("access-control-allow-origin", headers)
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["source"], "site")
+        self.assertEqual(data["audited"], 2)
+        self.assertEqual(data["skipped"], 2)
+        self.assertEqual(data["failed"], 1)
+        self.assertEqual(data["attempts"], 3)
+        self.assertEqual(data["max_pages"], 4)
+        self.assertEqual(data["crawl_delay"], 1.5)
+        self.assertTrue(data["coverage_partial"])
+        self.assertIn("partial coverage", data["coverage_message"].lower())
+        self.assertNotIn("html", data)
+        for page in data["pages"]:
+            self.assertNotIn("html", page)
+        self.assertEqual(len(data["skipped_reasons"]), 2)
+        self.assertEqual(data["pages"][1]["status"], "failed")
+        self.assertIn("404", data["pages"][1]["error"])
+
+    def test_audit_site_defaults_max_pages_and_validates_inputs(self) -> None:
+        fake_result = SiteAuditResult(
+            start_url="https://example.com/",
+            max_pages=10,
+            attempts=1,
+            pages=(PageAuditResult("https://example.com/", "audited", issues=()),),
+            skipped=(),
+            queued_remaining=0,
+            crawl_delay=0.0,
+            robots_status=404,
+        )
+        with mock.patch("clickseo.dashboard.crawl_site", return_value=fake_result) as mock_crawl:
+            status, _, _ = self._request(
+                "POST",
+                "/api/audit-site",
+                body=json.dumps({"url": "https://example.com/"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(status, 200)
+        mock_crawl.assert_called_once_with("https://example.com/", max_pages=10)
+
+        # Cross-origin & bad content-type rejected.
+        status, _, _ = self._request(
+            "POST",
+            "/api/audit-site",
+            body=json.dumps({"url": "https://example.com/"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+        )
+        self.assertEqual(status, 403)
+
+        status, _, _ = self._request(
+            "POST",
+            "/api/audit-site",
+            body=b"url=https://example.com/",
+            headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(status, 415)
+
+        # Oversized body rejected.
+        status, _, _ = self._request(
+            "POST",
+            "/api/audit-site",
+            body=b"{" + b" " * MAX_URL_REQUEST_BYTES + b"}",
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 413)
+
+        bad_bodies = [
+            (b"\xff\xfe", "utf-8"),
+            (b"{bad", "json"),
+            (json.dumps({"max_pages": 5}).encode("utf-8"), "url"),
+            (json.dumps({"url": "   "}).encode("utf-8"), "url"),
+            (json.dumps({"url": "https://example.com/", "extra": 1}).encode("utf-8"), "optional 'max_pages'"),
+            (json.dumps({"url": "https://example.com/", "max_pages": 0}).encode("utf-8"), "1 and 10"),
+            (json.dumps({"url": "https://example.com/", "max_pages": 11}).encode("utf-8"), "1 and 10"),
+            (json.dumps({"url": "https://example.com/", "max_pages": True}).encode("utf-8"), "integer"),
+            (json.dumps({"url": "https://example.com/", "max_pages": "4"}).encode("utf-8"), "integer"),
+        ]
+        for body, expected in bad_bodies:
+            with self.subTest(body=body):
+                status, _, resp = self._request(
+                    "POST",
+                    "/api/audit-site",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(status, 400)
+                self.assertIn(expected, json.loads(resp.decode("utf-8"))["error"].lower())
+
+        with mock.patch("clickseo.dashboard.crawl_site", side_effect=FetchError("Could not safely check robots.txt.")):
+            status, _, resp = self._request(
+                "POST",
+                "/api/audit-site",
+                body=json.dumps({"url": "https://example.com/", "max_pages": 3}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(status, 400)
+        self.assertIn("robots.txt", json.loads(resp.decode("utf-8"))["error"].lower())
+
+    def test_audit_site_allows_only_one_active_crawl_per_server(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        first_result: list[tuple[int, bytes]] = []
+        fake_site = SiteAuditResult(
+            start_url="https://example.com/",
+            max_pages=2,
+            attempts=1,
+            pages=(PageAuditResult("https://example.com/", "audited", issues=()),),
+            skipped=(),
+            queued_remaining=0,
+            crawl_delay=0.0,
+            robots_status=404,
+        )
+
+        def blocking_crawl(_url: str, *, max_pages: int = 10) -> SiteAuditResult:
+            del max_pages
+            started.set()
+            release.wait(timeout=5)
+            return fake_site
+
+        def run_first() -> None:
+            status, _, body = self._request(
+                "POST",
+                "/api/audit-site",
+                body=json.dumps({"url": "https://example.com/", "max_pages": 2}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            first_result.append((status, body))
+
+        with mock.patch("clickseo.dashboard.crawl_site", side_effect=blocking_crawl):
+            worker = threading.Thread(target=run_first)
+            worker.start()
+            self.assertTrue(started.wait(timeout=5), "First crawl did not start in time.")
+
+            try:
+                status2, _, body2 = self._request(
+                    "POST",
+                    "/api/audit-site",
+                    body=json.dumps({"url": "https://example.com/", "max_pages": 2}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(status2, 409)
+                self.assertIn("already running", json.loads(body2.decode("utf-8"))["error"].lower())
+            finally:
+                release.set()
+                worker.join(timeout=5)
+
+        self.assertEqual(first_result[0][0], 200)
+
+        # Lock is released after completion, so a subsequent crawl succeeds.
+        with mock.patch("clickseo.dashboard.crawl_site", return_value=fake_site):
+            status3, _, _ = self._request(
+                "POST",
+                "/api/audit-site",
+                body=json.dumps({"url": "https://example.com/", "max_pages": 2}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+        self.assertEqual(status3, 200)
 
 
 if __name__ == "__main__":

@@ -229,6 +229,79 @@ body {
   background-color: var(--surface-elevated);
 }
 
+.site-input-group {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.site-input-group .url-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.limit-field {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.limit-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.limit-input {
+  width: 4.5rem;
+  min-height: 44px;
+  padding: 0.5rem 0.6rem;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 0.9rem;
+  border-color: var(--border);
+  background-color: var(--surface-elevated);
+}
+
+.count-neutral {
+  color: #d1d5db;
+  background-color: var(--surface-elevated);
+  border-color: var(--border);
+}
+
+.site-skipped-summary {
+  margin-top: 0.75rem;
+}
+
+.site-page-url {
+  font-family: var(--font-mono);
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.site-page-checks {
+  margin-top: 0.55rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.site-page-fixes {
+  margin: 0.45rem 0 0;
+  padding-left: 1.1rem;
+  color: var(--text-muted);
+  font-size: 0.84rem;
+}
+
+.site-page-fixes li + li {
+  margin-top: 0.2rem;
+}
+
 .file-picker {
   flex: 1;
   min-width: 0;
@@ -955,11 +1028,23 @@ body {
 
   .mode-toggle {
     width: 100%;
+    flex-wrap: wrap;
   }
 
   .mode-tab {
-    flex: 1;
+    flex: 1 1 auto;
     text-align: center;
+    padding: 0.4rem 0.5rem;
+    font-size: 0.8rem;
+  }
+
+  .site-input-group {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .limit-field {
+    justify-content: space-between;
   }
 
   .file-picker {

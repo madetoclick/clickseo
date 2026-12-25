@@ -71,15 +71,27 @@ function createHarness(fetchImpl) {
   const ids = [
     "mode-file-btn",
     "mode-url-btn",
+    "mode-site-btn",
     "mode-description",
     "file-panel",
     "url-panel",
+    "site-panel",
     "audit-form",
     "html-file",
     "url-input",
+    "site-url-input",
+    "site-max-pages-input",
     "selected-file-label",
     "run-audit-btn",
+    "crawl-status-banner",
     "error-banner",
+    "site-results-section",
+    "site-result-url",
+    "site-result-meta",
+    "site-result-counts",
+    "site-skipped-summary",
+    "site-coverage-banner",
+    "site-result-pages",
     "results-section",
     "result-filename",
     "result-meta",
@@ -126,6 +138,13 @@ function createHarness(fetchImpl) {
   const elements = Object.fromEntries(ids.map((id) => [id, makeElement(id)]));
   elements["file-panel"].hidden = false;
   elements["url-panel"].hidden = true;
+  elements["site-panel"].hidden = true;
+  elements["site-max-pages-input"].value = "10";
+  elements["crawl-status-banner"].hidden = true;
+  elements["site-results-section"].hidden = true;
+  elements["site-result-meta"].hidden = true;
+  elements["site-skipped-summary"].hidden = true;
+  elements["site-coverage-banner"].hidden = true;
   elements["results-section"].hidden = true;
   elements["result-meta"].hidden = true;
   elements["preview-section"].hidden = true;
@@ -870,6 +889,159 @@ async function run() {
     return;
   }
 
+  if (scenario === "site_crawl_renders_results_and_hides_single_page_controls") {
+    const calls = [];
+    const { elements } = createHarness(async (url, opts) => {
+      calls.push({ url, body: JSON.parse(opts.body) });
+      return {
+        ok: true,
+        async json() {
+          return {
+            source: "site",
+            start_url: "https://example.com/",
+            max_pages: 4,
+            attempts: 3,
+            audited: 2,
+            skipped: 2,
+            failed: 1,
+            queued_remaining: 1,
+            crawl_delay: 1.5,
+            robots_status: 200,
+            skipped_reasons: [
+              { reason: "external_origin", label: "external origin", count: 1 },
+              { reason: "non_html_file", label: "non-HTML file", count: 1 },
+            ],
+            coverage_partial: true,
+            coverage_message: "Partial coverage — stopped at the 4-page limit with 1 queued page(s) not visited.",
+            pages: [
+              {
+                url: "https://example.com/",
+                status: "audited",
+                error: null,
+                checks: THREE_PASSED,
+              },
+              {
+                url: "https://example.com/missing",
+                status: "failed",
+                error: "Request failed with HTTP 404 Not Found.",
+                checks: [],
+              },
+              {
+                url: "https://example.com/about",
+                status: "audited",
+                error: null,
+                checks: TWO_PASSED,
+              },
+            ],
+          };
+        },
+      };
+    });
+
+    // Keyboard cycle across all 3 tabs: file -> url -> site -> file.
+    await elements["mode-file-btn"].dispatch("keydown", { key: "ArrowRight", preventDefault() {} });
+    assert.equal(elements["mode-url-btn"].getAttribute("aria-selected"), "true");
+    await elements["mode-url-btn"].dispatch("keydown", { key: "ArrowRight", preventDefault() {} });
+    assert.equal(elements["mode-site-btn"].getAttribute("aria-selected"), "true");
+    assert.equal(elements["site-panel"].hidden, false);
+    assert.equal(elements["file-panel"].hidden, true);
+    assert.equal(elements["url-panel"].hidden, true);
+    assert.match(elements["mode-description"].textContent, /same origin/i);
+    assert.match(elements["mode-description"].textContent, /not the entire site/i);
+    assert.match(elements["mode-description"].textContent, /may not stop/i);
+
+    elements["site-url-input"].value = "https://example.com/";
+    elements["site-max-pages-input"].value = "4";
+    await elements["audit-form"].dispatch("submit");
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "/api/audit-site");
+    assert.deepEqual(calls[0].body, { url: "https://example.com/", max_pages: 4 });
+    assert.equal(elements["site-results-section"].hidden, false);
+    assert.equal(elements["results-section"].hidden, true);
+    assert.equal(elements["preview-section"].hidden, true);
+    assert.equal(elements["print-report-btn"].hidden, true);
+    assert.equal(elements["print-report"].hidden, true);
+    assert.match(elements["site-result-counts"].textContent, /2 audited/);
+    assert.match(elements["site-result-counts"].textContent, /2 skipped/);
+    assert.match(elements["site-result-counts"].textContent, /1 failed/);
+    assert.match(elements["site-result-counts"].textContent, /3\/4 attempts/);
+    assert.match(elements["site-skipped-summary"].textContent, /1 external origin/);
+    assert.match(elements["site-coverage-banner"].textContent, /partial coverage/i);
+    assert.equal(elements["site-result-pages"].children.length, 3);
+    assert.match(elements["site-result-pages"].textContent, /HTTP 404/);
+    assert.match(elements["site-result-pages"].textContent, /Meta description: MISSING/);
+    assert.equal(elements["crawl-status-banner"].hidden, true);
+
+    // Editing page limit clears stale crawl results immediately.
+    elements["site-max-pages-input"].value = "5";
+    await elements["site-max-pages-input"].dispatch("input");
+    assert.equal(elements["site-results-section"].hidden, true);
+
+    // Invalid limit fails before fetch.
+    elements["site-max-pages-input"].value = "11";
+    await elements["audit-form"].dispatch("submit");
+    assert.equal(calls.length, 1);
+    assert.match(elements["error-banner"].textContent, /1 and 10/);
+    return;
+  }
+
+  if (scenario === "site_crawl_ignores_late_response_and_prevents_stale_display") {
+    let resolveCrawl;
+    let crawlSignal;
+    const { elements } = createHarness((url, opts) => {
+      if (url === "/api/audit-site") {
+        crawlSignal = opts.signal;
+        return new Promise((resolve) => {
+          resolveCrawl = resolve;
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    await elements["mode-site-btn"].dispatch("click");
+    elements["site-url-input"].value = "https://example.com/";
+    const pending = elements["audit-form"].dispatch("submit");
+
+    assert.equal(elements["run-audit-btn"].disabled, true);
+    assert.equal(elements["run-audit-btn"].textContent, "Crawling…");
+    assert.equal(elements["crawl-status-banner"].hidden, false);
+    assert.match(elements["crawl-status-banner"].textContent, /may not stop/i);
+
+    // Switch back to HTML file tab while crawl is in flight.
+    await elements["mode-file-btn"].dispatch("click");
+    assert.equal(crawlSignal.aborted, true);
+    assert.equal(elements["crawl-status-banner"].hidden, true);
+    assert.equal(elements["run-audit-btn"].disabled, false);
+
+    // Late crawl response must NOT render in file mode.
+    resolveCrawl({
+      ok: true,
+      async json() {
+        return {
+          source: "site",
+          start_url: "https://example.com/",
+          max_pages: 10,
+          attempts: 1,
+          audited: 1,
+          skipped: 0,
+          failed: 0,
+          queued_remaining: 0,
+          crawl_delay: 0,
+          robots_status: 404,
+          skipped_reasons: [],
+          coverage_partial: false,
+          coverage_message: "Limited crawl.",
+          pages: [{ url: "https://example.com/", status: "audited", error: null, checks: THREE_PASSED }],
+        };
+      },
+    });
+    await pending;
+    assert.equal(elements["site-results-section"].hidden, true);
+    assert.equal(elements["site-result-pages"].children.length, 0);
+    return;
+  }
+
   throw new Error(`Unknown scenario: ${scenario}`);
 }
 
@@ -932,6 +1104,12 @@ class TestFrontendAuditFlow(unittest.TestCase):
 
     def test_print_report_file_strips_local_path_and_hides_on_failure(self) -> None:
         self._run_scenario("print_report_file_strips_local_path_and_hides_on_failure")
+
+    def test_site_crawl_renders_results_and_hides_single_page_controls(self) -> None:
+        self._run_scenario("site_crawl_renders_results_and_hides_single_page_controls")
+
+    def test_site_crawl_ignores_late_response_and_prevents_stale_display(self) -> None:
+        self._run_scenario("site_crawl_ignores_late_response_and_prevents_stale_display")
 
 
 if __name__ == "__main__":

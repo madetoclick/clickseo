@@ -40,6 +40,15 @@
             aria-controls="url-panel"
             tabindex="-1"
           >Website URL</button>
+          <button
+            id="mode-site-btn"
+            class="mode-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="site-panel"
+            tabindex="-1"
+          >Website crawl</button>
         </div>
       </div>
 
@@ -71,11 +80,55 @@
             >
           </div>
 
+          <div id="site-panel" class="input-panel site-panel" role="tabpanel" aria-labelledby="mode-site-btn" hidden>
+            <div class="site-input-group">
+              <label class="sr-only" for="site-url-input">Starting website URL</label>
+              <input
+                id="site-url-input"
+                class="text-input url-input"
+                type="url"
+                inputmode="url"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="https://example.com/"
+              >
+              <label class="limit-field" for="site-max-pages-input">
+                <span class="limit-label">Max pages</span>
+                <input
+                  id="site-max-pages-input"
+                  class="text-input limit-input"
+                  type="number"
+                  min="1"
+                  max="10"
+                  step="1"
+                  value="10"
+                  aria-describedby="mode-description"
+                >
+              </label>
+            </div>
+          </div>
+
           <button id="run-audit-btn" class="btn btn-primary" type="submit">Run audit</button>
         </div>
       </form>
 
+      <div id="crawl-status-banner" class="alert alert-info" role="status" aria-live="polite" hidden></div>
       <div id="error-banner" class="alert alert-error" role="alert" hidden></div>
+    </section>
+
+    <section id="site-results-section" class="card results-card" aria-labelledby="site-results-heading" hidden>
+      <div class="card-header">
+        <div>
+          <h2 id="site-results-heading" class="card-title">Website crawl audit</h2>
+          <p id="site-result-url" class="filename-label"></p>
+          <p id="site-result-meta" class="result-meta" hidden></p>
+        </div>
+        <div id="site-result-counts" class="count-group" aria-live="polite"></div>
+      </div>
+
+      <p id="site-skipped-summary" class="result-meta site-skipped-summary" hidden></p>
+      <div id="site-coverage-banner" class="alert alert-info" role="status" hidden></div>
+      <ul id="site-result-pages" class="check-list"></ul>
     </section>
 
     <section id="results-section" class="card results-card" aria-labelledby="results-heading" hidden>
@@ -161,7 +214,7 @@
   </main>
 
   <footer class="container site-footer">
-    <p>Local-first dashboard on 127.0.0.1:8765 · URL mode fetches one public page on request · No file writes.</p>
+    <p>Local-first dashboard on 127.0.0.1:8765 · URL and crawl modes fetch public pages on request · No file writes.</p>
   </footer>
 
   <article id="print-report" class="print-report" aria-label="Printable SEO Audit Report" hidden>
